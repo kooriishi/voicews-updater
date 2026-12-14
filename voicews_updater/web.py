@@ -10,6 +10,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
 from . import __version__
+from .connection import ServerConnectionError
 from .state import BusyError
 from .ui import render_html
 
@@ -90,6 +91,9 @@ class _Handler(BaseHTTPRequestHandler):
                               "text/html; charset=utf-8")
         if path == "/api/status":
             return self._send(200, self.engine.status())
+        if path == "/api/connection":
+            status = self.engine.status()
+            return self._send(200, status["connection"])
         if path == "/api/logs":
             status = self.engine.status()
             lines = [
@@ -97,6 +101,7 @@ class _Handler(BaseHTTPRequestHandler):
                 f"模式：{status['mode']} 机型：{status['profile_label']}",
                 f"当前版本：{status['current_version']} 状态：{status['state']}",
                 f"服务：{status['service']['label']} 导览：{status['tour']['label']}",
+                f"服务器连接：{status['connection']['label']}",
                 "",
                 *status["logs"],
             ]
@@ -114,10 +119,30 @@ class _Handler(BaseHTTPRequestHandler):
         path = urlparse(self.path).path
         body = self._read_json()
         engine = self.engine
-        if engine.machine.busy and path in ("/api/check", "/api/update", "/api/rollback"):
+        if engine.machine.busy and path in (
+                "/api/check", "/api/update", "/api/rollback",
+                "/api/connect", "/api/disconnect"):
             return self._send(409, {"error": "已有操作正在进行，请等待完成后再试",
                                     **engine.status()})
-        if path == "/api/check":
+        if path == "/api/connect":
+            # Synchronous: establishing the master connection takes a
+            # moment and the UI needs the result (and any password error)
+            # right away.  The password is only in this request body and
+            # backend memory during connect; it is never logged/stored.
+            password = body.get("password")
+            try:
+                result = engine.connect_server(
+                    body.get("host"), body.get("user"),
+                    body.get("port"), password)
+            except ServerConnectionError as exc:
+                return self._send(400, {"error": str(exc), **engine.status()})
+            finally:
+                password = None
+                body.pop("password", None)
+            return self._send(200, result)
+        elif path == "/api/disconnect":
+            return self._send(200, engine.disconnect_server())
+        elif path == "/api/check":
             self._run_async(engine.check)
         elif path == "/api/update":
             source = body.get("source") or "remote"

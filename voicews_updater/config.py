@@ -2,8 +2,9 @@
 
 The updater reads the same ``release.env`` style key=value format the
 existing publish/pull tooling uses, plus a few updater-specific keys.
-Real server addresses and key paths live only in the robot-local config
-file (default ``/opt/robot/state/updater.env``), never in this repo.
+Preset server addresses live only in the robot-local config file
+(default ``/opt/robot/state/updater.env``), never in this repo.  The SSH
+password is entered in the UI at connect time and is never stored.
 """
 
 from __future__ import annotations
@@ -13,6 +14,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .connection import parse_server_entry
 from .util import parse_key_value_info
 
 PROFILES = ("wheel", "two_feet")
@@ -28,7 +30,7 @@ class Config:
     release_root: str = "/media/ubuntu/DATA/voicews_release"
     pull_servers: list = field(default_factory=list)
     server_port: int = 22
-    pull_key: str = "/opt/robot/.ssh/voicews_pull_key"
+    server_user: str = "ubuntu"
     robot_user: str = "hoson"
     install_dir: Path = Path("/opt/robot/current/voice_system")
     state_dir: Path = Path("/opt/robot/state")
@@ -53,6 +55,17 @@ class Config:
 
     def server_profile_root(self) -> str:
         return f"{self.release_root.rstrip('/')}/{self.variant}/{self.profile}"
+
+    def server_presets(self) -> list:
+        """Preset servers from VOICEWS_PULL_SERVERS for the UI dropdown."""
+        presets = []
+        for entry in self.pull_servers:
+            parsed = parse_server_entry(
+                entry, default_user=self.server_user,
+                default_port=self.server_port)
+            if parsed and parsed not in presets:
+                presets.append(parsed)
+        return presets
 
 
 def _read_env_file(path):
@@ -129,7 +142,7 @@ def load_config(config_path=None, overrides=None, sandbox_root=None) -> Config:
     values.update(_read_env_file(path))
     for key in list(values) + [
         "VOICEWS_PROFILE", "VOICEWS_VARIANT", "VOICEWS_RELEASE_ROOT",
-        "VOICEWS_PULL_SERVERS", "VOICEWS_SERVER_PORT", "VOICEWS_PULL_KEY",
+        "VOICEWS_PULL_SERVERS", "VOICEWS_SERVER_PORT", "VOICEWS_SERVER_USER",
         "VOICEWS_ROBOT_USER", "VOICEWS_INSTALL_DIR", "VOICEWS_STATE_DIR",
         "VOICEWS_BACKUP_DIR", "VOICEWS_STAGE_DIR", "VOICEWS_MIN_FREE_GB",
         "VOICEWS_HEALTH_TIMEOUT", "VOICEWS_TOUR_CHECK",
@@ -151,8 +164,8 @@ def load_config(config_path=None, overrides=None, sandbox_root=None) -> Config:
             cfg.server_port = int(values["VOICEWS_SERVER_PORT"])
         except ValueError:
             pass
-    if values.get("VOICEWS_PULL_KEY"):
-        cfg.pull_key = values["VOICEWS_PULL_KEY"]
+    if values.get("VOICEWS_SERVER_USER"):
+        cfg.server_user = values["VOICEWS_SERVER_USER"]
     if values.get("VOICEWS_ROBOT_USER"):
         cfg.robot_user = values["VOICEWS_ROBOT_USER"]
     for key, attr in (

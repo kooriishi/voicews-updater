@@ -51,6 +51,19 @@ max-height: 320px; overflow: auto; color: #b8c4d6;}
 .foot a { color: #9fc3ff; align-self: center;}
 select { min-height: 56px; font-size: 18px; border-radius: 12px; padding: 8px;
 background: #0d1219; color: #f2f5f9; border: 1px solid #2c3a4f;}
+.conn-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+gap: 12px; margin-top: 10px;}
+.conn-grid label { display: block; font-size: 16px; color: #b8c4d6; margin-bottom: 6px;}
+.conn-grid input, .conn-grid select { width: 100%; min-height: 56px; font-size: 19px;
+padding: 10px 14px; border-radius: 12px; border: 1px solid #2c3a4f;
+background: #0d1219; color: #f2f5f9;}
+.conn-grid input:disabled, .conn-grid select:disabled { opacity: .55;}
+#btn-connect { background: #1e6fd9; color: #fff; font-weight: 700;}
+#btn-disconnect { background: #4a2c14; color: #ffd9ae;}
+.conn-actions { display: flex; gap: 12px; margin-top: 14px; flex-wrap: wrap;}
+.conn-actions button { flex: 1 1 200px;}
+#conn-status { font-size: 20px;}
+.conn-note { font-size: 15px; color: #93a5bd; line-height: 1.6;}
 </style>
 </head>
 <body>
@@ -60,6 +73,31 @@ background: #0d1219; color: #f2f5f9; border: 1px solid #2c3a4f;}
 <span class="badge" id="profile">机型：-</span>
 <span class="badge mode" id="mode" style="display:none"></span>
 </header>
+
+<div class="card" id="conn-card">
+<div>更新服务器：<b id="conn-status">未连接</b></div>
+<div class="conn-grid">
+<div><label for="conn-preset">选择服务器 IP</label>
+<select id="conn-preset"></select></div>
+<div><label for="conn-host">服务器 IP / 主机名</label>
+<input id="conn-host" type="text" inputmode="decimal" autocomplete="off"
+placeholder="例如 192.0.2.10"></div>
+<div><label for="conn-user">用户名</label>
+<input id="conn-user" type="text" autocomplete="off" value="ubuntu"></div>
+<div><label for="conn-port">端口</label>
+<input id="conn-port" type="number" min="1" max="65535" value="22"></div>
+<div><label for="conn-password">服务器密码</label>
+<input id="conn-password" type="password" autocomplete="current-password"
+placeholder="输入密码连接（不保存）"></div>
+</div>
+<div class="conn-actions">
+<button id="btn-connect">连接服务器</button>
+<button id="btn-disconnect" disabled>断开连接</button>
+</div>
+<div class="conn-note">密码只用于建立一条连接，之后检查与下载都复用这条连接，
+不会保存密码，也不需要配置密钥。连接失效时重新输入密码连接即可；
+不用服务器时也可以直接用下方 U 盘/本地目录更新。</div>
+</div>
 
 <div class="card" id="status-card">
 <div>当前版本：<b id="cur">检查中…</b></div>
@@ -101,6 +139,7 @@ background: #0d1219; color: #f2f5f9; border: 1px solid #2c3a4f;}
 <script>
 const token = document.querySelector('meta[name="updater-token"]').content;
 let last = null;
+let connInitialized = false;
 const $ = id => document.getElementById(id);
 
 async function post(path, body) {
@@ -113,6 +152,12 @@ const data = await resp.json().catch(() => ({}));
 if (!resp.ok) alert(data.error || ('操作失败（' + resp.status + '）'));
 if (data.state) render(data);
 return data;
+}
+
+function applyPreset(preset) {
+$('conn-host').value = preset.host;
+$('conn-user').value = preset.user;
+$('conn-port').value = preset.port;
 }
 
 function fmtDisk(bytes) {
@@ -148,13 +193,54 @@ $('latest').innerHTML = '<span class="warn">' + (s.latest_error || '尚未检查
 }
 $('disk').textContent = fmtDisk(s.disk_free_bytes);
 
+const conn = s.connection || {connected: false, presets: []};
+const connStatus = $('conn-status');
+connStatus.innerHTML = conn.connected
+? '<span class="ok">● ' + conn.label + '</span>'
+: '<span class="warn">○ ' + conn.label + '</span>';
+const presetSel = $('conn-preset');
+if (!connInitialized) {
+connInitialized = true;
+presetSel.innerHTML = '';
+const manual = document.createElement('option');
+manual.value = '';
+manual.textContent = (conn.presets && conn.presets.length)
+? '手动输入…' : '（无预置，手动输入）';
+presetSel.appendChild(manual);
+(conn.presets || []).forEach((preset, idx) => {
+const opt = document.createElement('option');
+opt.value = String(idx);
+opt.textContent = preset.user + '@' + preset.host + ':' + preset.port;
+presetSel.appendChild(opt);
+});
+if (conn.presets && conn.presets.length) {
+presetSel.value = '0';
+applyPreset(conn.presets[0]);
+} else {
+$('conn-user').value = conn.default_user || 'ubuntu';
+$('conn-port').value = conn.default_port || 22;
+}
+if (conn.host) $('conn-host').value = conn.host;
+if (conn.user) $('conn-user').value = conn.user;
+if (conn.port) $('conn-port').value = conn.port;
+}
+const connBusy = s.busy;
+$('btn-connect').disabled = connBusy || conn.connected;
+$('btn-connect').textContent = conn.connected ? '已连接服务器' : '连接服务器';
+$('btn-disconnect').disabled = connBusy || !conn.connected;
+['conn-preset','conn-host','conn-user','conn-port','conn-password']
+.forEach(id => { $(id).disabled = connBusy || conn.connected; });
+
 const busy = s.busy;
 const tourBusy = s.tour.status === 'busy' || s.tour.status === 'paused';
 const btn = $('btn-update');
-btn.disabled = busy || tourBusy ||!s.latest;
+const needsConn = s.connection && s.connection.required && !s.connection.connected
+&& !(s.latest && s.latest.source === 'local');
+btn.disabled = busy || tourBusy ||!s.latest || needsConn;
 btn.textContent = tourBusy? '导览进行中，暂不能更新'
-: (!s.latest? '未连接更新服务器（可用 U 盘更新）'
-: (s.update_available? '一键更新到最新版本': '重新安装当前版本（修复）'));
+: (needsConn? '请先连接更新服务器（或用 U 盘更新）'
+: (!s.latest? '暂无可用新版本（可用 U 盘更新）'
+: (s.update_available? '一键更新到最新版本': '重新安装当前版本（修复）')));
 $('btn-check').disabled = busy;
 $('btn-local').disabled = busy || tourBusy;
 $('btn-rollback').disabled = busy ||!s.backups.length;
@@ -193,6 +279,34 @@ render(await resp.json());
 } catch (e) { /* server restarting */}
 }
 
+$('conn-preset').onchange = () => {
+const presets = (last && last.connection && last.connection.presets) || [];
+const idx = $('conn-preset').value;
+if (idx !== '' && presets[Number(idx)]) applyPreset(presets[Number(idx)]);
+};
+$('btn-connect').onclick = async () => {
+const host = $('conn-host').value.trim();
+const password = $('conn-password').value;
+if (!host) { alert('请先选择或填写服务器 IP'); return; }
+if (!password) { alert('请输入服务器密码'); return; }
+$('btn-connect').disabled = true;
+$('btn-connect').textContent = '正在连接…';
+try {
+const data = await post('/api/connect', {
+host: host,
+user: $('conn-user').value.trim() || 'ubuntu',
+port: Number($('conn-port').value || 22),
+password: password
+});
+if (data && data.connection && data.connection.connected) post('/api/check');
+} finally {
+$('conn-password').value = '';
+}
+};
+$('conn-password').addEventListener('keydown', ev => {
+if (ev.key === 'Enter') $('btn-connect').click();
+});
+$('btn-disconnect').onclick = () => post('/api/disconnect');
 $('btn-check').onclick = () => post('/api/check');
 $('btn-update').onclick = () => {
 if (confirm('更新过程约需 1～3 分钟，期间机器人语音将暂时停止，更新完成后自动恢复并校验。是否继续？'))

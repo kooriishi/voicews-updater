@@ -1,5 +1,5 @@
 #!/bin/bash
-# voicews-updater 受限特权 helper（版本 0.1.0）
+# voicews-updater 受限特权 helper（版本 0.2.0）
 #
 # 本脚本只接受白名单子命令，且所有目标路径均写死在下方常量中，
 # 调用方无法通过参数改写安装、备份或状态目录。普通用户通过 sudoers

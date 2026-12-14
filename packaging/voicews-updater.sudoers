@@ -1,4 +1,4 @@
-# voicews-updater sudoers 模板（版本 0.1.0）
+# voicews-updater sudoers 模板（版本 0.2.0）
 # 安装位置：/etc/sudoers.d/voicews-updater（root:root，权限 0440）
 # 仅允许机器人用户免密以 root 运行受限特权 helper 这一个程序；
 # helper 内部再做子命令与路径白名单校验。不要放宽为通配符或 shell。

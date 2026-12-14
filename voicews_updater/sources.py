@@ -1,10 +1,10 @@
-"""Update sources: rsync/SSH release server (rrsync -ro compatible) and
-offline local / USB directories.
+"""Update sources: release server over the reused SSH master connection,
+and offline local / USB directories.
 
-Server probing uses *only* rsync --list-only and rsync file fetches, never
-a remote shell, so a read-only ``rrsync -ro`` key works exactly like a
-normal login key.  Both the full server path and the rrsync-relative
-bases (``.`` and ``./<profile>``) are tried.
+The server is reached through the password-authenticated ControlMaster
+connection established in :mod:`voicews_updater.connection`; probing uses
+rsync --list-only and rsync file fetches over that socket, so no SSH key
+and no repeated password prompt are involved.
 """
 
 from __future__ import annotations
@@ -120,26 +120,22 @@ def resolve_local_release(path, version=None) -> Release:
 
 
 class RsyncSource:
-    def __init__(self, config, runner=None, sleep=time.sleep, log=None):
+    def __init__(self, config, connection=None, runner=None,
+                 sleep=time.sleep, log=None):
         self.config = config
+        self.connection = connection
         self._runner = runner or self._default_runner
         self._sleep = sleep
         self._log = log or (lambda line: None)
 
     # -- ssh / rsync plumbing -------------------------------------------
     def ssh_options(self) -> list:
-        opts = [
-            "-p", str(self.config.server_port),
-            "-o", "BatchMode=yes",
-            "-o", "StrictHostKeyChecking=accept-new",
-            "-o", "ConnectTimeout=6",
-            "-o", "ServerAliveInterval=15",
-            "-o", "ServerAliveCountMax=4",
-        ]
-        key = self.config.pull_key
-        if key and Path(key).is_file():
-            opts += ["-i", key, "-o", "IdentitiesOnly=yes"]
-        return opts
+        """Reuse the master connection; never prompt, never use a key."""
+        if self.connection is None or not self.connection.connected:
+            raise SourceError(
+                "尚未连接更新服务器：请先在上方选择服务器 IP 并输入密码连接，"
+                "或插入 U 盘使用离线更新")
+        return self.connection.reuse_ssh_options()
 
     def _rsh(self) -> str:
         return "ssh " + " ".join(shlex.quote(o) for o in self.ssh_options())
@@ -188,46 +184,47 @@ class RsyncSource:
         ]
 
     # -- probing ----------------------------------------------------------
-    def probe_latest(self, attempts=4, backoff=(2, 4, 6, 8)):
-        """Find the latest release, trying servers in order with backoff.
+    def probe_latest(self, attempts=3, backoff=(2, 4, 6)):
+        """Find the latest release on the connected server.
 
         Returns a Release or raises SourceError with a user-facing message.
         """
-        if not self.config.pull_servers:
+        if self.connection is None or not self.connection.is_alive():
             raise SourceError(
-                "还没有配置更新服务器地址（updater.env 里的 VOICEWS_PULL_SERVERS），"
-                "可以先用 U 盘/本地目录更新"
-            )
+                "尚未连接更新服务器：请先在上方选择服务器 IP 并输入密码连接，"
+                "或插入 U 盘使用离线更新")
+        server = self.connection.host
         last_error = ""
         for attempt in range(attempts):
-            for server in self.config.pull_servers:
-                for base in self.candidate_bases():
-                    rc, out, err = self._list_only(server, f"{base}/releases/")
-                    if rc == 0:
-                        version = latest_from_listing(out)
-                        if not version:
-                            last_error = "服务器上还没有可用的版本"
-                            continue
-                        info = self._fetch_info(server, base, version)
-                        return Release(
-                            version=version,
-                            info=info,
-                            source="remote",
-                            server=server,
-                            base=base,
-                            versions=versions_from_listing(out),
-                        )
-                    last_error = (err or "").strip().splitlines()[-1] if err.strip() else f"rsync 退出码 {rc}"
-                    if rc == 255:
-                        # Connection-level failure: other bases on this
-                        # server will fail the same way, move on.
-                        break
+            for base in self.candidate_bases():
+                rc, out, err = self._list_only(server, f"{base}/releases/")
+                if rc == 0:
+                    version = latest_from_listing(out)
+                    if not version:
+                        last_error = "服务器上还没有可用的版本"
+                        continue
+                    info = self._fetch_info(server, base, version)
+                    return Release(
+                        version=version,
+                        info=info,
+                        source="remote",
+                        server=server,
+                        base=base,
+                        versions=versions_from_listing(out),
+                    )
+                last_error = (err or "").strip().splitlines()[-1] if err.strip() else f"rsync 退出码 {rc}"
+                if rc == 255:
+                    break
+            if not self.connection.is_alive():
+                raise SourceError(
+                    "与服务器的连接已失效，请重新输入密码连接后再检查更新")
             if attempt < attempts - 1:
                 delay = backoff[min(attempt, len(backoff) - 1)]
-                self._log(f"连接更新服务器失败，{delay} 秒后重试（第 {attempt + 1} 次）")
+                self._log(f"读取服务器版本失败，{delay} 秒后重试（第 {attempt + 1} 次）")
                 self._sleep(delay)
         raise SourceError(
-            "无法连接更新服务器，请检查 WiFi/网络，或插入 U 盘使用离线更新"
+            "无法读取服务器上的版本信息，请确认服务器 IP 和发布目录配置，"
+            "或插入 U 盘使用离线更新"
             + (f"（{last_error}）" if last_error else "")
         )
 
@@ -239,6 +236,9 @@ class RsyncSource:
         stage_dir.mkdir(parents=True, exist_ok=True)
         if release.source == "local":
             return self._download_local(release, stage_dir, progress)
+        if self.connection is None or not self.connection.is_alive():
+            raise SourceError(
+                "尚未连接更新服务器：请先选择服务器 IP 并输入密码连接后再更新")
         remote = f"{release.server}:{release.base}/releases/{release.version}/"
         argv = [
             "rsync", "-a", "--delete",
@@ -257,6 +257,10 @@ class RsyncSource:
                 delay = backoff[min(attempt, len(backoff) - 1)]
                 self._log(f"下载中断，{delay} 秒后断点续传（第 {attempt + 1} 次）")
                 self._sleep(delay)
+        if self.connection is not None and not self.connection.is_alive():
+            raise SourceError(
+                "下载过程中与服务器的连接已失效，请重新输入密码连接后重试"
+                f"（{last_error}）")
         raise SourceError(f"下载新版本失败，请检查网络后重试（{last_error}）")
 
     def _download_local(self, release: Release, stage_dir: Path, progress=None):

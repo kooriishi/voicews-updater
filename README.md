@@ -1,12 +1,19 @@
 # 语音系统一键更新工具（voicews-updater）
 
-版本：0.1.0
+版本：0.2.0
 
 机器人语音系统的一键更新工具：现场人员双击桌面图标「语音系统更新」，
-在本地浏览器页面中检查新版本、确认更新，工具自动完成下载校验、
-备份、停服务、应用新版本、启动与健康检查；失败时自动回滚到更新前备份。
+在本地浏览器页面中**选择服务器 IP、输入服务器密码连接**，再点
+「一键更新到最新版本」，工具自动完成下载校验、备份、停服务、
+应用新版本、启动与健康检查；失败时自动回滚到更新前备份。
 
-- 纯 Python 3.10+ 标准库实现，无第三方依赖。
+- **单个可执行文件**分发：下载 `voicews-updater` 一个文件，
+  `chmod +x` 后运行即可（见「机器人安装」）。
+- 纯 Python 3.10+ 标准库实现，无第三方依赖（PyInstaller 二进制版
+  连 Python 都不需要；zipapp 版用机器人自带 python3）。
+- **密码连接、连接复用**：密码只在连接时输入一次，后端用 OpenSSH
+  ControlMaster 建立一条主连接，检查版本与 rsync 下载全部复用这条
+  连接；**不需要在机器人上配置 SSH 密钥，密码不保存**。
 - 本地 Web UI 只监听 `127.0.0.1:8765`，不对外开放。
 - 语音系统默认安装目录：`/opt/robot/current/voice_system`
 - 状态目录：`/opt/robot/state`；备份目录：`/opt/robot/backup`
@@ -16,15 +23,19 @@
 
 ## 功能概览
 
+- 服务器连接区：从预置列表下拉选择服务器 IP（或手动输入 IP/主机名），
+  用户名（默认 `ubuntu`）与端口（默认 22）可改，输入密码点
+  「连接服务器」；连接状态实时显示，可随时断开。
 - 检查发布服务器上是否有新版本，并展示版本信息。
 - 一键更新：下载到暂存目录并校验完整性后，才停止语音服务。
 - 更新前自动备份当前语音系统，默认保留最近 2 份。
 - 受保护文件白名单：日志、导览草稿/发布/检查点等文件在更新与回滚时
   不被覆盖、不被删除（见「安全机制」）。
 - 更新后健康检查；不通过时自动回滚到更新前备份并重新拉起服务。
-- 导览互斥：导览进行中不允许更新；导览状态未知时明确提示并阻止更新，
+- 导览互斥：导览进行中不允许更新；导览状态未知时明确提示，
   不会假装空闲。
-- 开发机 mock 模式与 dry-run 沙箱模式，便于无机器人环境联调界面与流程。
+- 离线兜底：不连接服务器也能用 U 盘/本地目录更新。
+- 开发机 mock 模式与 dry-run 沙箱模式，便于无机器人环境联调。
 
 ## 架构
 
@@ -32,14 +43,16 @@
 桌面图标「语音系统更新」
   └─ /bin/bash /opt/robot/updater/launch_ui.sh（普通用户运行）
        ├─ 已有服务响应 127.0.0.1:8765/api/status → 直接打开浏览器复用
-       └─ 否则后台启动 python3 -m voicews_updater serve
-            --config /opt/robot/state/updater.env
-            （工作目录 /opt/robot/updater，日志在
-              ~/.cache/voicews-updater/launch.log）
+       └─ 否则后台启动已安装的单个可执行文件
+            /opt/robot/updater/voicews-updater serve
+              --config /opt/robot/state/updater.env
+            （源码安装时改用 python3 -m voicews_updater serve）
 
 本地 Web UI（只监听 127.0.0.1:8765）
   └─ Python 后端（标准库）
-       ├─ 只读拉取：ssh/rsync + 只读密钥，从发布服务器拉取到暂存目录
+       ├─ 服务器连接：输入密码 → SSH_ASKPASS 建立 OpenSSH
+       │    ControlMaster 主连接（socket 在用户私有 runtime 目录，
+       │    ControlPersist 30 分钟），之后 ssh/rsync 全部复用
        ├─ 导览互斥检查、磁盘空间检查、下载完整性校验
        ├─ 停/启用户级 systemd 服务 robot-voice
        └─ 特权操作经 sudo 调用受限 helper：
@@ -53,76 +66,83 @@ helper 这一个程序（见 `packaging/voicews-updater.sudoers`），
 helper 内部写死安装/备份/状态目录并严格校验参数，
 调用方无法借它读写白名单之外的路径。
 
-## 开发机运行（mock / dry-run）
+## 机器人使用步骤（现场人员）
 
-在项目根目录执行，无需机器人与发布服务器：
+1. 双击桌面图标「语音系统更新」，浏览器打开更新界面。
+2. 在「更新服务器」区选择服务器 IP（或手动输入），确认用户名/端口，
+   输入服务器密码，点「连接服务器」。显示「已连接」后密码框自动清空。
+3. 点「重新检查更新」确认有新版本，再点「一键更新到最新版本」，
+   在确认弹窗点确定。更新约 1～3 分钟，期间语音暂时停止，
+   完成后自动恢复；界面会报告成功或已自动回滚。
+4. 用完可点「断开连接」；不点的话连接 30 分钟无活动后自动失效，
+   下次重新输入密码连接即可。
+5. 没有网络时：把 U 盘更新目录路径填到下方，
+   点「从 U 盘/本地目录更新」，不需要连接服务器。
 
-```bash
-# mock 模式：模拟有新版本
-python3 -m voicews_updater --mock
+## 密码与连接安全说明
 
-# mock 场景：health_fail（更新后健康检查失败，走自动回滚演示）
-python3 -m voicews_updater --mock-scenario=health_fail
+- **密码不保存**：密码只经本机回环地址（127.0.0.1）从页面传到后端，
+  只在建立连接期间存在于后端内存；不写配置文件、不写日志、
+  不进诊断导出、不出现在进程命令行或环境变量中。
+- **传递方式**：后端通过 `SSH_ASKPASS` 辅助程序把密码交给 ssh；
+  辅助程序本身不含密码，它从后端的一个私有 Unix socket
+  （位于权限 0700 的用户 runtime 目录）取密码；连接建立或失败后
+  该 socket 立即关闭、密码副本清除。
+- **连接复用**：建立的是 OpenSSH ControlMaster 主连接
+  （`ControlPersist=30m`）。之后查版本、拉取版本信息、rsync 下载
+  都通过主连接的 socket 复用（`ssh -S <socket> -o ControlMaster=no`），
+  不再重复要密码。点「断开连接」会立即销毁主连接；
+  连接失效（超时/断网）时界面会明确提示重新输入密码连接。
+- **主机密钥（TOFU）**：首次连接某台服务器时用
+  `StrictHostKeyChecking=accept-new` 自动记录其主机密钥；
+  之后若服务器主机密钥变化，连接会被拒绝并提示先向维护人员确认，
+  防止连到冒充的服务器。首次连接请确保 IP 填的是真服务器。
+- **服务器账号最小权限建议**：给更新用的服务器账号只开放发布目录
+  的读取权限即可（例如专用账号、目录只读权限）；本工具只需要
+  rsync 读取发布目录，不需要写服务器。
+- 页面接口带随机令牌且校验 Host 只允许本机访问，防止其他网页
+  冒充操作本机更新器。
 
-# 其余 mock 场景：
-#   --mock-scenario=new_version   有新版本
-#   --mock-scenario=up_to_date    已是最新
-#   --mock-scenario=tour_busy     导览进行中，更新被阻止
-#   --mock-scenario=offline       发布服务器不可达
-#   --mock-scenario=health_fail   健康检查失败
+## 机器人安装
 
-# dry-run 沙箱：全部文件操作落在沙箱目录内，不触碰真实安装目录
-python3 -m voicews_updater --dry-run --sandbox-root /tmp/voicews-sandbox
+### 方式一：单个可执行文件（推荐）
 
-# 运行测试
-python3 -m unittest discover -s tests -v
-```
-
-机器人上的正式入口（由启动脚本调用，一般不手工执行）：
-
-```bash
-python3 -m voicews_updater serve --config /opt/robot/state/updater.env
-```
-
-## 机器人安装步骤
-
-### 1. 发布服务器端：配置只读拉取密钥
-
-为每台机器人（或每批机器人）准备一对专用 SSH 密钥，公钥写入发布
-服务器的 `authorized_keys`，并用 `rrsync -ro` 把该密钥限制为
-只能只读拉取发布根目录。示例（占位符按实际环境替换）：
-
-```text
-command="rrsync -ro /media/ubuntu/DATA/voicews_release",no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding ssh-ed25519 <public-key> voicews-pull
-```
-
-说明：
-
-- `rrsync` 为 rsync 自带的受限脚本，通常位于发布服务器的
-  `/usr/bin/rrsync`；若不在默认路径，`command=` 中写其绝对路径。
-- 如机器人来源地址固定，可再加 `from="<robot-source-address>"`
-  限制来源。
-- 该密钥只能读发布目录，不能登录 shell、不能写服务器；
-  即使机器人侧密钥泄露，影响也限于发布包只读泄露。
-
-### 2. 机器人端：放置只读拉取密钥
-
-把上一步的只读密钥放到固定位置，权限 0600、属主为机器人用户：
+从 GitHub Release 下载 `voicews-updater`（Ubuntu 22.04 构建的
+PyInstaller 二进制），拷到机器人后：
 
 ```bash
-sudo install -d -m 0700 /opt/robot/.ssh
-# 将只读密钥文件复制到 /opt/robot/.ssh/voicews_pull_key 后执行：
-sudo chown hoson:hoson /opt/robot/.ssh/voicews_pull_key
-sudo chmod 0600 /opt/robot/.ssh/voicews_pull_key
+chmod +x voicews-updater
+sudo ./voicews-updater --self-install
 ```
 
-### 3. 运行安装脚本
+自安装会把可执行文件装到 `/opt/robot/updater/voicews-updater`，
+并安装特权 helper、sudoers、桌面图标与默认配置。
+（不带 sudo 运行 `--self-install` 时只提取安装资源并打印
+下一步要执行的 sudo 命令。）
+
+也可以不安装、直接运行单个文件打开界面（此时备份/应用等特权
+操作仍需要已安装的 helper；正式部署请先自安装）：
+
+```bash
+./voicews-updater --config /opt/robot/state/updater.env
+```
+
+两种单文件形态：
+
+- **PyInstaller 二进制**（Release 提供）：不依赖机器人上的 Python；
+  与构建机 glibc 绑定，Release 由 GitHub Actions 在 Ubuntu 22.04
+  上构建，适用于 Ubuntu 22.04 机器人。
+- **zipapp 版**（`bash packaging/build_executable.sh --zipapp` 构建）：
+  单个文件、依赖机器人自带 python3（Ubuntu 22.04 为 3.10，
+  代码保持 3.10 兼容），适合自己快速打包。
+
+### 方式二：源码安装（备选）
 
 ```bash
 sudo bash packaging/install_updater.sh
 ```
 
-机器人用户不是 `hoson` 时，先指定再运行：
+机器人用户不是 `hoson` 时：
 
 ```bash
 sudo VOICEWS_ROBOT_USER=<robot-user> bash packaging/install_updater.sh
@@ -130,12 +150,14 @@ sudo VOICEWS_ROBOT_USER=<robot-user> bash packaging/install_updater.sh
 
 安装脚本会：
 
-- 把项目复制到 `/opt/robot/updater`（排除 `__pycache__` 与 `.git`）；
+- 把项目复制到 `/opt/robot/updater`（排除缓存、构建产物与 `.git`）；
+  带 `--executable <路径>` 时同时把单个可执行文件装到
+  `/opt/robot/updater/voicews-updater`，启动脚本优先用它；
 - 安装特权 helper 到 `/usr/local/libexec/voicews-updater-apply`
   （root:root，0755）；
 - 安装 sudoers 到 `/etc/sudoers.d/voicews-updater`（0440，
   并用 `visudo -cf` 校验，校验失败则删除并报错）；
-- 创建 `/opt/robot/state`、`/opt/robot/backup`、`/opt/robot/.ssh`
+- 创建 `/opt/robot/state`、`/opt/robot/backup`
   （0700，属主为机器人用户；用户不存在时警告但继续，
   创建用户后请重跑安装脚本）；
 - 在 `/opt/robot/state/updater.env` 不存在时由
@@ -145,28 +167,26 @@ sudo VOICEWS_ROBOT_USER=<robot-user> bash packaging/install_updater.sh
 - 把桌面图标「语音系统更新」复制到机器人用户的 `~/Desktop` 与
   `~/.local/share/applications` 并加执行位。
 
-注意：以 snapshot 方式分发本仓库时不保留脚本执行位，
-安装脚本统一用 `/bin/bash` 调用并在安装时给脚本补上执行位，
-桌面图标的 `Exec` 同样用 `/bin/bash` 调用启动脚本，
-因此无需手工 `chmod`。
+安装脚本绝不覆盖：现有的 `robot.env`、现有的 `updater.env`。
+**不需要再放置任何 SSH 密钥**，服务器密码由现场人员在界面输入。
 
-安装脚本绝不覆盖：现有的 `robot.env`、现有的 `updater.env`、
-已放置的只读拉取密钥。
-
-### 4. 填写 updater.env
+### 填写 updater.env（可选预置）
 
 编辑 `/opt/robot/state/updater.env`，至少核对：
 
 - `VOICEWS_PROFILE`：机型 profile（`wheel` 或 `two_feet`）；
 - `VOICEWS_VARIANT`：发布变体（默认 `voicews-cad`，
   固定在配置中，界面内不切换）；
-- `VOICEWS_PULL_SERVERS`：发布服务器，如
-  `ubuntu@<release-server>`，把占位符换成实际主机名；
+- `VOICEWS_PULL_SERVERS`：预置服务器列表（界面下拉选择），
+  格式 `[用户名@]服务器IP[:端口]`，空格分隔可写多个；
+  把占位符 `<server-ip>` 换成实际 IP。不填也可以，
+  现场在界面手动输入 IP；
+- `VOICEWS_SERVER_USER` / `VOICEWS_SERVER_PORT`：默认用户名/端口；
 - `VOICEWS_RELEASE_ROOT`：发布根目录
   （默认 `/media/ubuntu/DATA/voicews_release`）；
-- `VOICEWS_PULL_KEY`、`VOICEWS_ROBOT_USER` 及各目录路径。
+- `VOICEWS_ROBOT_USER` 及各目录路径。
 
-### 5. 启动
+### 启动
 
 双击桌面图标「语音系统更新」，或以普通用户运行：
 
@@ -189,30 +209,79 @@ sudo bash packaging/uninstall_updater.sh
 保留 `/opt/robot/state`（含 `updater.env`）、备份与语音系统本身。
 只有加 `--purge-env` 时才删除 `updater.env`。
 
+## 构建单个可执行文件
+
+```bash
+# 自动选择：有 PyInstaller 用 PyInstaller onefile，否则回退 zipapp
+bash packaging/build_executable.sh
+
+# 强制 zipapp（依赖目标机 python3，任意 Linux 可构建）
+bash packaging/build_executable.sh --zipapp
+
+# 强制 PyInstaller（需先 pip install pyinstaller；
+# 给 Ubuntu 22.04 机器人用时请在 Ubuntu 22.04 上构建）
+bash packaging/build_executable.sh --pyinstaller
+```
+
+产物为 `dist/voicews-updater`。仓库的 GitHub Actions
+（`.github/workflows/build-executable.yml`）在 Ubuntu 22.04 +
+Python 3.10 上跑测试、构建 PyInstaller 二进制、上传 artifact，
+打 `v*` 标签时把二进制附到 GitHub Release。
+
+## 开发机运行（mock / dry-run）
+
+在项目根目录执行，无需机器人与发布服务器：
+
+```bash
+# mock 模式：模拟有新版本（连接区任意非空密码即可连接）
+python3 -m voicews_updater --mock
+
+# mock 场景：health_fail（更新后健康检查失败，走自动回滚演示）
+python3 -m voicews_updater --mock-scenario=health_fail
+
+# 其余 mock 场景：
+#   --mock-scenario=new_version   有新版本
+#   --mock-scenario=up_to_date    已是最新
+#   --mock-scenario=tour_busy     导览进行中，更新被阻止
+#   --mock-scenario=offline       发布服务器不可达
+#   --mock-scenario=health_fail   健康检查失败
+
+# dry-run 沙箱：全部文件操作落在沙箱目录内，不触碰真实安装目录
+python3 -m voicews_updater --dry-run --sandbox-root /tmp/voicews-sandbox
+
+# 运行测试
+python3 -m unittest discover -s tests -v
+```
+
+mock 模式同样模拟连接流程：未连接时检查/更新会提示先连接，
+空密码报错，断开后需重新连接；U 盘/本地目录更新不依赖连接。
+
 ## 更新流程与安全机制
 
-1. **检查更新**：用只读密钥从发布服务器读取版本信息；
-   服务器不可达时明确提示离线，不进入更新。
-2. **互斥与前置检查**：导览进行中（活动中或暂停中）阻止更新；
+1. **连接服务器**：选择 IP、输入密码建立 ControlMaster 主连接；
+   未连接时检查/在线更新会被拦截并提示先连接（离线更新不受影响）。
+2. **检查更新**：通过复用连接读取服务器版本信息；
+   连接失效时明确提示重新输入密码连接。
+3. **互斥与前置检查**：导览进行中（活动中或暂停中）阻止更新；
    语音服务未运行时视为可安全更新；导览状态无法确认时界面明确
    提示「状态未知」，不假装空闲（默认警告后可继续，把
    `VOICEWS_TOUR_CHECK=strict` 可改为未知时也阻止更新）。同时检查
    暂存/安装所在磁盘可用空间（默认至少 5 GB）。
-3. **先下载校验，后停服务**：新版本先完整下载到暂存目录
+4. **先下载校验，后停服务**：新版本先完整下载到暂存目录
    `/tmp/voice_system_deploy_hoson` 并校验完整性；
    下载或校验失败时语音服务保持运行、现行版本不受影响。
-4. **停服务并备份**：校验通过后才停止用户级 systemd 服务
+5. **停服务并备份**：校验通过后才停止用户级 systemd 服务
    `robot-voice`，再经 helper（或直接）把当前语音系统备份到
    `/opt/robot/backup`，并把
    `/opt/robot/state/robot.env` 与 `config/tour` 目录另存到
    对应的 `<backup_name>.meta/` 供核对；备份默认保留最近 2 份，
    更旧的由 helper 的 `prune-backups` 清理。
-5. **应用新版本**：经 helper 把暂存内容同步到
+6. **应用新版本**：经 helper 把暂存内容同步到
    `/opt/robot/current/voice_system`，
    修正属主并给顶层脚本加执行位。
-6. **启动与健康检查**：重新启动 `robot-voice`，在超时
+7. **启动与健康检查**：重新启动 `robot-voice`，在超时
    （默认 60 秒）内做健康检查。
-7. **失败自动回滚**：应用或健康检查失败时，经 helper 回滚到
+8. **失败自动回滚**：应用或健康检查失败时，经 helper 回滚到
    更新前备份并重新拉起服务，界面明确报告已回滚及失败原因。
 
 受保护白名单（更新与回滚同步时既不覆盖也不删除）：
@@ -235,36 +304,44 @@ sudo bash packaging/uninstall_updater.sh
 
 开发机：
 
-- [ ] `python3 -m voicews_updater --mock` 能打开界面并显示有新版本。
-- [ ] `--mock-scenario=up_to_date` 显示已是最新，不提供更新。
+- [ ] `python3 -m voicews_updater --mock` 能打开界面；
+      未连接时提示先连接，任意非空密码可连接，空密码报错。
+- [ ] 连接后检查显示有新版本；断开后更新被拦截并提示重连。
+- [ ] `--mock-scenario=up_to_date` 显示已是最新。
 - [ ] `--mock-scenario=tour_busy` 时更新被阻止并说明原因。
 - [ ] `--mock-scenario=offline` 时明确提示离线，服务不受影响。
 - [ ] `--mock-scenario=health_fail` 时演示自动回滚并报告结果。
 - [ ] `--dry-run --sandbox-root /tmp/voicews-sandbox` 的全部文件
       操作只落在沙箱内。
+- [ ] `bash packaging/build_executable.sh --zipapp` 生成
+      `dist/voicews-updater`，`./dist/voicews-updater --mock`
+      能打开界面并走通连接流程。
 - [ ] `python3 -m unittest discover -s tests -v` 全部通过。
 - [ ] 所有 shell 脚本通过 `bash -n` 语法校验。
 
 机器人实机：
 
-- [ ] `sudo bash packaging/install_updater.sh` 成功；
-      `visudo -cf /etc/sudoers.d/voicews-updater` 通过。
+- [ ] `sudo ./voicews-updater --self-install` 成功；
+      `visudo -cf /etc/sudoers.d/voicews-updater` 通过；
+      `/opt/robot/updater/voicews-updater` 存在且可执行。
 - [ ] helper 为 root:root 0755；sudoers 为 0440；
-      `/opt/robot/state`、`/opt/robot/backup`、`/opt/robot/.ssh`
+      `/opt/robot/state`、`/opt/robot/backup`
       为 0700 且属主为机器人用户。
-- [ ] 只读拉取密钥在 `/opt/robot/.ssh/voicews_pull_key`，
-      权限 0600；用它只能只读拉取发布目录，不能登录发布服务器。
-- [ ] `updater.env` 已填实际发布服务器、profile 与变体；
-      重跑安装脚本不覆盖已有 `updater.env`、`robot.env` 与密钥。
+- [ ] `updater.env` 预置服务器 IP 已填（或确认现场手动输入）；
+      重跑安装不覆盖已有 `updater.env` 与 `robot.env`。
 - [ ] 双击桌面图标能打开界面；再次双击复用已有服务、不重复启动；
       界面只监听 `127.0.0.1:8765`（可用 `ss -ltn` 核对）。
-- [ ] 有新版本时完整走通：下载校验 → 备份 → 停服务 → 应用 →
-      启动 → 健康检查通过 → 界面报告新版本。
+- [ ] 选择服务器 IP、输入密码能连接；密码错误时有明确中文提示；
+      连接成功后密码框清空，日志/诊断里不出现密码。
+- [ ] 连接后完整走通：检查 → 下载校验 → 备份 → 停服务 → 应用 →
+      启动 → 健康检查通过 → 界面报告新版本；全程只输一次密码。
+- [ ] 断开连接后在线更新被拦截；重新输入密码连接后恢复。
 - [ ] 更新后受保护白名单文件（日志、导览草稿/发布/检查点）
       内容与更新前一致。
 - [ ] 备份目录只保留最近 2 份 `voice_system_*` 及其 `.meta`。
-- [ ] 导览进行中点更新被阻止；导览状态未知时明确提示并阻止。
-- [ ] 断网或发布服务器不可达时明确提示，且语音服务保持运行。
+- [ ] 导览进行中点更新被阻止；导览状态未知时明确提示。
+- [ ] 断网时连接失败有明确提示，且语音服务保持运行；
+      U 盘/本地目录更新仍可用。
 - [ ] 人为制造健康检查失败时自动回滚到更新前版本并恢复服务。
 - [ ] 卸载脚本删除 helper/sudoers/图标/更新工具目录，
       且保留状态、备份与语音系统。
@@ -276,25 +353,36 @@ sudo bash packaging/uninstall_updater.sh
   profile 与发布包是否匹配。
 - 发布变体固定在 `updater.env` 的 `VOICEWS_VARIANT` 中，
   界面内不提供变体切换；换变体需改配置后重启更新服务。
-- 只读拉取密钥是否已在发布服务器端按 `rrsync -ro` 配置、
-  机器人端密钥是否已放置且权限 0600，实机联调前需逐项确认；
-  未配置时检查更新会失败并提示离线/不可达。
-- 离线 U 盘更新方式保留为兜底，本工具不替代它；
-  无网络现场仍按原 U 盘流程操作。
-- `dog` 机型未纳入首版，不要在 dog 机型上使用本工具更新。
+- 服务器账号需允许密码登录（`PasswordAuthentication yes`）；
+  若服务器只允许密钥登录，需先在服务器端为更新账号开启密码登录
+  或改用专用账号。建议该账号对发布目录只有读取权限。
+- 首次连接自动记录服务器主机密钥（TOFU），首次连接前请确认
+  IP 无误；服务器重装系统后主机密钥变化会被拒绝连接，
+  需维护人员清理机器人 `~/.ssh/known_hosts` 中对应记录。
+- 主连接 30 分钟无活动自动失效；下载大包时连接有流量不会失效，
+  但长时间停留在界面不操作后需重新输入密码连接。
+- PyInstaller 二进制与构建机 glibc 绑定：Release 二进制在
+  Ubuntu 22.04 构建，适用于 Ubuntu 22.04 机器人；
+  自己在更新系统上构建的二进制可能无法在 22.04 上运行，
+  这种情况请用 zipapp 版（依赖机器人 python3.10）。
+- 离线 U 盘更新方式保留为兜底；无网络现场仍可按 U 盘流程操作。
+- `dog` 机型未纳入本版，不要在 dog 机型上使用本工具更新。
 - 实机联调还需确认：用户级 systemd 服务名 `robot-voice` 与
   机器人用户一致；安装/状态/备份/暂存路径与现场布局一致；
   发布根目录的版本目录结构与变体命名与工具预期一致；
   健康检查判据与 60 秒超时是否足够；导览状态的判定来源可靠；
   桌面环境与浏览器（Chrome/Chromium 或 `xdg-open`）可用；
-  机器人与发布服务器均已安装 rsync（服务器端含 `rrsync`）。
+  机器人与发布服务器均已安装 rsync，机器人有 OpenSSH 客户端。
 
 ## 目录说明
 
 ```text
 voicews_updater/            Python 源码（标准库实现）
+  connection.py             密码连接 + ControlMaster 复用
+  resources.py              打包资源读取（源码/PyInstaller/zipapp）
 tests/                      单元测试
 packaging/
+  build_executable.sh       构建单个可执行文件（PyInstaller/zipapp）
   voicews-updater-apply     受限特权 helper（安装到 /usr/local/libexec/）
   voicews-updater.sudoers   sudoers 模板（安装到 /etc/sudoers.d/）
   voice-updater.desktop     桌面图标「语音系统更新」
@@ -302,4 +390,6 @@ packaging/
   updater.env.example       配置示例
   install_updater.sh        安装脚本（sudo bash 调用）
   uninstall_updater.sh      卸载脚本（sudo bash 调用）
+.github/workflows/
+  build-executable.yml      Ubuntu 22.04 构建二进制并发布 Release
 ```

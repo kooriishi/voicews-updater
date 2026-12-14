@@ -1,11 +1,11 @@
 #!/bin/bash
-# voicews-updater 卸载脚本（版本 0.1.0）
+# voicews-updater 卸载脚本（版本 0.2.0）
 #
 # 用法：sudo bash packaging/uninstall_updater.sh [--purge-env]
 #
 # 删除：特权 helper、sudoers、桌面图标、/opt/robot/updater。
 # 保留：/opt/robot/state（含 updater.env 与 robot.env）、
-#       /opt/robot/backup 中的备份、语音系统本身、只读拉取密钥。
+#       /opt/robot/backup 中的备份、语音系统本身。
 # 仅在显式传入 --purge-env 时才删除 updater.env。
 set -euo pipefail
 
@@ -105,7 +105,7 @@ main() {
         printf '保留配置：%s（如需删除请加 --purge-env）\n' "$ENV_DEST"
     fi
 
-    printf '保留未动：%s（状态）、/opt/robot/backup（备份）、语音系统本身、只读拉取密钥\n' \
+    printf '保留未动：%s（状态）、/opt/robot/backup（备份）、语音系统本身\n' \
         "$STATE_DIR"
 }
 

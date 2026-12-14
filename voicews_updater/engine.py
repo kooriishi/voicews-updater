@@ -17,6 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from .config import current_version
+from .connection import MockServerConnection, ServerConnection, ServerConnectionError
 from .fsync import list_backups, make_backup, prune_backups, seed_stage, sync_tree
 from .health import HealthChecker
 from .sources import Release, RsyncSource, SourceError, resolve_local_release
@@ -32,7 +33,8 @@ class UpdateError(RuntimeError):
 
 class UpdaterEngine:
     def __init__(self, config, mode="normal", mock_scenario="new_version",
-                 sleep=time.sleep, mock_delay=0.15, health=None, source=None):
+                 sleep=time.sleep, mock_delay=0.15, health=None, source=None,
+                 connection=None):
         if mode not in ("normal", "mock", "dry-run"):
             raise ValueError(f"未知模式：{mode}")
         if mock_scenario not in MOCK_SCENARIOS:
@@ -44,7 +46,14 @@ class UpdaterEngine:
         self._mock_delay = mock_delay
         self.machine = StateMachine()
         self.health = health or HealthChecker(config, log=self.machine.log)
-        self.source = source or RsyncSource(config, log=self.machine.log)
+        if connection is not None:
+            self.connection = connection
+        elif mode == "mock":
+            self.connection = MockServerConnection(log=self.machine.log)
+        else:
+            self.connection = ServerConnection(log=self.machine.log)
+        self.source = source or RsyncSource(
+            config, connection=self.connection, log=self.machine.log)
         self.latest = None          # Release or None
         self.latest_error = None
         self._service = {"active": False, "label": "未知"}
@@ -88,7 +97,16 @@ class UpdaterEngine:
             "update_available": update_available,
             "disk_free_bytes": disk_free,
             "backups": backups,
-            "can_update": bool(latest) and not tour_busy and not snap["busy"],
+            "connection": {
+                **self.connection.status(),
+                "presets": self.config.server_presets(),
+                "default_user": self.config.server_user,
+                "default_port": self.config.server_port,
+                "required": self.mode != "dry-run",
+            },
+            "can_update": bool(latest) and not tour_busy and not snap["busy"]
+            and (self.mode == "dry-run" or self.connection.connected
+                 or (latest and latest.get("source") == "local")),
             "can_rollback": bool(backups) and not snap["busy"],
         })
         return snap
@@ -103,6 +121,22 @@ class UpdaterEngine:
         return None
 
     # ------------------------------------------------------------------
+    # server connection (password once, then ControlMaster reuse)
+    # ------------------------------------------------------------------
+    def connect_server(self, host, user, port, password) -> dict:
+        """Connect to the release server; password is never stored."""
+        try:
+            self.connection.connect(host, user, port, password)
+        finally:
+            password = None
+        self.machine.log("服务器连接已建立，可以检查更新了")
+        return self.status()
+
+    def disconnect_server(self) -> dict:
+        self.connection.disconnect()
+        return self.status()
+
+    # ------------------------------------------------------------------
     # check
     # ------------------------------------------------------------------
     def check(self) -> dict:
@@ -110,7 +144,16 @@ class UpdaterEngine:
             self.machine.transition(State.CHECKING, "正在检查当前版本与服务器最新版本…")
             try:
                 if self.mode == "mock":
-                    self._mock_check()
+                    self._refresh_mock_local_state()
+                    if not self.connection.connected:
+                        self.latest = None
+                        self.latest_error = (
+                            "尚未连接更新服务器：请先在上方选择服务器 IP "
+                            "并输入密码连接（模拟：任意非空密码），"
+                            "或使用 U 盘/本地目录更新")
+                        self.machine.log(self.latest_error)
+                    else:
+                        self._mock_check()
                 elif self.mode == "dry-run":
                     self._refresh_local_state(simulated=True)
                     release = resolve_local_release(self._sandbox_release_root())
@@ -119,14 +162,21 @@ class UpdaterEngine:
                     self.machine.log(f"沙箱最新版本：{release.version}")
                 else:
                     self._refresh_local_state()
-                    try:
-                        self.latest = self.source.probe_latest()
-                        self.latest_error = None
-                        self.machine.log(f"服务器最新版本：{self.latest.version}")
-                    except SourceError as exc:
+                    if not self.connection.is_alive():
                         self.latest = None
-                        self.latest_error = str(exc)
-                        self.machine.log(f"检查服务器版本失败：{exc}")
+                        self.latest_error = (
+                            "尚未连接更新服务器：请先在上方选择服务器 IP "
+                            "并输入密码连接，或插入 U 盘使用离线更新")
+                        self.machine.log(self.latest_error)
+                    else:
+                        try:
+                            self.latest = self.source.probe_latest()
+                            self.latest_error = None
+                            self.machine.log(f"服务器最新版本：{self.latest.version}")
+                        except SourceError as exc:
+                            self.latest = None
+                            self.latest_error = str(exc)
+                            self.machine.log(f"检查服务器版本失败：{exc}")
                 self.machine.transition(State.READY, self._ready_message())
             except Exception as exc:  # keep UI alive with a clear message
                 self.machine.fail(f"检查失败：{exc}")
@@ -155,14 +205,17 @@ class UpdaterEngine:
         }
         self._tour = self.health.tour_status()
 
-    def _mock_check(self):
-        self._sleep(self._mock_delay)
-        scenario = self.mock_scenario
+    def _refresh_mock_local_state(self):
         self._service = {"active": True, "label": "正常运行中（模拟）"}
-        if scenario == "tour_busy":
+        if self.mock_scenario == "tour_busy":
             self._tour = {"status": "busy", "value": 1, "label": "正在导览中（模拟）"}
         else:
             self._tour = {"status": "idle", "value": 0, "label": "空闲（模拟）"}
+
+    def _mock_check(self):
+        self._sleep(self._mock_delay)
+        scenario = self.mock_scenario
+        self._refresh_mock_local_state()
         if scenario == "offline":
             self.latest = None
             self.latest_error = "无法连接更新服务器，请检查 WiFi 或插入 U 盘使用离线更新（模拟）"
@@ -183,6 +236,12 @@ class UpdaterEngine:
     # ------------------------------------------------------------------
     def update(self, source_type="remote", local_path=None, version=None) -> dict:
         with self.machine.begin_operation():
+            if source_type == "remote" and self.mode != "dry-run" \
+                    and not self.connection.connected:
+                self.machine.fail(
+                    "尚未连接更新服务器：请先在上方选择服务器 IP 并输入密码"
+                    "连接后再更新，或使用 U 盘/本地目录更新")
+                return self.status()
             if self.mode == "mock":
                 self._mock_update(source_type)
                 return self.status()

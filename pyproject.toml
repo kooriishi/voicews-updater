@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "voicews-updater"
-version = "0.1.0"
-description = "One-click voice system updater for robots (local web UI, rsync/rrsync, backup and rollback)"
+version = "0.2.0"
+description = "One-click voice system updater for robots (local web UI, password SSH connection reuse, backup and rollback)"
 requires-python = ">=3.10"
 dependencies = []
 

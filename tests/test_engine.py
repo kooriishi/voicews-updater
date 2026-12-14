@@ -8,9 +8,12 @@ from voicews_updater.engine import UpdaterEngine
 from voicews_updater.state import BusyError
 
 
-def mock_engine(scenario):
-    return UpdaterEngine(Config(), mode="mock", mock_scenario=scenario,
-                         sleep=lambda s: None, mock_delay=0)
+def mock_engine(scenario, connect=True):
+    engine = UpdaterEngine(Config(), mode="mock", mock_scenario=scenario,
+                           sleep=lambda s: None, mock_delay=0)
+    if connect:
+        engine.connect_server("192.0.2.10", "ubuntu", 22, "any-password")
+    return engine
 
 
 class TestMockScenarios(unittest.TestCase):
@@ -62,6 +65,36 @@ class TestMockScenarios(unittest.TestCase):
         status = engine.rollback()
         self.assertEqual(status["state"], "ROLLED_BACK")
         self.assertEqual(status["current_version"], "20261210_165748")
+
+    def test_unconnected_check_and_update_prompt_to_connect(self):
+        engine = mock_engine("new_version", connect=False)
+        status = engine.check()
+        self.assertIsNone(status["latest"])
+        self.assertIn("尚未连接", status["latest_error"])
+        self.assertFalse(status["connection"]["connected"])
+        status = engine.update()
+        self.assertEqual(status["state"], "FAILED")
+        self.assertIn("尚未连接", status["error"])
+        # Local/USB update does not need a server connection.
+        status = engine.update(source_type="local", local_path="/media/usb/release")
+        self.assertEqual(status["state"], "SUCCEEDED")
+
+    def test_mock_connect_disconnect_reconnect(self):
+        from voicews_updater.connection import ServerConnectionError
+        engine = mock_engine("new_version", connect=False)
+        with self.assertRaises(ServerConnectionError):
+            engine.connect_server("192.0.2.10", "ubuntu", 22, "")
+        status = engine.connect_server("192.0.2.10", "ubuntu", 22, "secret-pw")
+        self.assertTrue(status["connection"]["connected"])
+        self.assertEqual(status["connection"]["host"], "192.0.2.10")
+        self.assertNotIn("secret-pw", str(status))
+        status = engine.check()
+        self.assertTrue(status["update_available"])
+        status = engine.disconnect_server()
+        self.assertFalse(status["connection"]["connected"])
+        status = engine.update()
+        self.assertEqual(status["state"], "FAILED")
+        self.assertIn("尚未连接", status["error"])
 
     def test_reentry_guard(self):
         engine = mock_engine("new_version")

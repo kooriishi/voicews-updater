@@ -1,24 +1,28 @@
 #!/bin/bash
-# voicews-updater 安装脚本（版本 0.1.0）
+# voicews-updater 安装脚本（版本 0.2.0）
 #
-# 用法：sudo bash packaging/install_updater.sh
-# 通过 /bin/bash 显式调用，因此即使以 snapshot 方式分发丢失了
-# 脚本执行位也能运行；本脚本会给安装后的脚本补上执行位。
+# 用法：sudo bash packaging/install_updater.sh [--executable <可执行文件路径>]
+# 单个可执行文件自安装（sudo ./voicews-updater --self-install）时会以
+# --executable 传入自身路径，本脚本把可执行文件装到
+# /opt/robot/updater/voicews-updater；源码方式不带此参数，
+# 启动脚本改用 python3 -m voicews_updater。
+# 通过 /bin/bash 显式调用，因此即使分发时丢失了脚本执行位也能运行；
+# 本脚本会给安装后的脚本补上执行位。
 #
 # 本脚本绝不覆盖：现有的 /opt/robot/state/robot.env、
-# 现有的 /opt/robot/state/updater.env、已放置的只读拉取密钥。
+# 现有的 /opt/robot/state/updater.env。
+# 服务器密码在界面里连接时输入、不保存，本脚本不涉及任何密钥。
 set -euo pipefail
 
 UPDATER_DIR=/opt/robot/updater
 STATE_DIR=/opt/robot/state
 BACKUP_DIR=/opt/robot/backup
-SSH_DIR=/opt/robot/.ssh
 INSTALL_DIR=/opt/robot/current/voice_system
 HELPER_DEST=/usr/local/libexec/voicews-updater-apply
 SUDOERS_DEST=/etc/sudoers.d/voicews-updater
 ENV_DEST="${STATE_DIR}/updater.env"
-KEY_DEST="${SSH_DIR}/voicews_pull_key"
 ROBOT_USER="${VOICEWS_ROBOT_USER:-hoson}"
+EXECUTABLE_SRC=""
 
 err() {
     printf '错误：%s\n' "$*" >&2
@@ -28,28 +32,62 @@ warn() {
     printf '警告：%s\n' "$*" >&2
 }
 
+parse_args() {
+    while (( $# > 0 )); do
+        case "$1" in
+            --executable)
+                if (( $# < 2 )); then
+                    err "--executable 需要一个路径参数"
+                    return 1
+                fi
+                EXECUTABLE_SRC="$2"
+                shift 2
+                ;;
+            -h|--help)
+                printf '用法：sudo bash install_updater.sh [--executable <路径>]\n'
+                exit 0
+                ;;
+            *)
+                err "未知参数：$1"
+                return 1
+                ;;
+        esac
+    done
+}
+
 main() {
     local script_dir project_dir packaging_dir
     local tmp_helper tmp_sudoers
     local user_exists=0 robot_home=""
     local profile_file profile_value candidate
-    local desktop_dir
+    local desktop_dir dir required script
+
+    parse_args "$@" || return 1
 
     if (( EUID != 0 )); then
         err "安装需要 root 权限，请运行：sudo bash install_updater.sh"
         return 1
     fi
-
+    if [[ -n "$EXECUTABLE_SRC" && ! -f "$EXECUTABLE_SRC" ]]; then
+        err "可执行文件不存在：$EXECUTABLE_SRC"
+        return 1
+    fi
     if [[ ! "$ROBOT_USER" =~ ^[a-z_][a-z0-9_-]*$ ]]; then
         err "机器人用户名不合法：$ROBOT_USER"
         return 1
     fi
 
     script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    project_dir="$(dirname -- "$script_dir")"
-    packaging_dir="${project_dir}/packaging"
+    if [[ -f "${script_dir}/voicews-updater-apply" \
+          && ! -d "$(dirname -- "$script_dir")/voicews_updater" ]]; then
+        # 单个可执行文件 --self-install 提取出的 packaging 目录。
+        packaging_dir="$script_dir"
+        project_dir="$script_dir"
+    else
+        project_dir="$(dirname -- "$script_dir")"
+        packaging_dir="${project_dir}/packaging"
+    fi
 
-    local required
     for required in \
         "${packaging_dir}/voicews-updater-apply" \
         "${packaging_dir}/voicews-updater.sudoers" \
@@ -78,15 +116,24 @@ main() {
         warn "机器人用户 $ROBOT_USER 不存在；目录属主与桌面图标将跳过，创建用户后请重跑本脚本"
     fi
 
-    # 1. 把项目复制到 /opt/robot/updater（排除缓存与版本库目录）。
-    #    不带 --delete，避免误删暂存目录等运行期内容。
+    # 1. 把项目（源码方式）或 packaging 资源（可执行文件方式）复制到
+    #    /opt/robot/updater。不带 --delete，避免误删运行期内容。
     mkdir -p -- "$UPDATER_DIR"
-    if [[ "$project_dir" != "$UPDATER_DIR" ]]; then
+    if [[ "$project_dir" != "$UPDATER_DIR" && -d "${project_dir}/voicews_updater" ]]; then
         rsync -a \
             --exclude='__pycache__/' \
             --exclude='.git/' \
             --exclude='*.pyc' \
+            --exclude='dist/' \
+            --exclude='build/' \
             -- "${project_dir}/" "${UPDATER_DIR}/"
+    else
+        mkdir -p -- "${UPDATER_DIR}/packaging"
+        rsync -a -- "${packaging_dir}/" "${UPDATER_DIR}/packaging/"
+    fi
+    if [[ -n "$EXECUTABLE_SRC" ]]; then
+        install -m 0755 -- "$EXECUTABLE_SRC" "${UPDATER_DIR}/voicews-updater"
+        printf '已安装单个可执行文件：%s\n' "${UPDATER_DIR}/voicews-updater"
     fi
     chmod 0755 -- "$UPDATER_DIR"
     chmod -R a+rX -- "$UPDATER_DIR"
@@ -95,8 +142,6 @@ main() {
     # 因此把 packaging 中的启动脚本再复制一份到更新工具根目录。
     install -m 0755 -- "${packaging_dir}/launch_ui.sh" "${UPDATER_DIR}/launch_ui.sh"
 
-    # snapshot 分发不保留执行位，这里统一补上。
-    local script
     shopt -s nullglob
     for script in "${UPDATER_DIR}/packaging"/*.sh \
                   "${UPDATER_DIR}/packaging/voicews-updater-apply" \
@@ -108,7 +153,6 @@ main() {
     shopt -u nullglob
 
     # 2. 安装受限特权 helper（root:root 0755）。
-    #    机器人用户非默认值时，改写 helper 中写死的 ROBOT_USER 一行。
     mkdir -p -- "$(dirname -- "$HELPER_DEST")"
     tmp_helper="$(mktemp)"
     # shellcheck disable=SC2064
@@ -143,9 +187,8 @@ main() {
     fi
     printf '已安装 sudoers：%s\n' "$SUDOERS_DEST"
 
-    # 4. 创建状态、备份与密钥目录（0700，属主为机器人用户）。
-    local dir
-    for dir in "$STATE_DIR" "$BACKUP_DIR" "$SSH_DIR"; do
+    # 4. 创建状态与备份目录（0700，属主为机器人用户）。
+    for dir in "$STATE_DIR" "$BACKUP_DIR"; do
         if [[ -L "$dir" ]]; then
             err "目录不得是符号链接：$dir"
             return 1
@@ -156,16 +199,13 @@ main() {
             chown -- "${ROBOT_USER}:${ROBOT_USER}" "$dir"
         fi
     done
-    printf '已准备目录：%s、%s、%s\n' "$STATE_DIR" "$BACKUP_DIR" "$SSH_DIR"
+    printf '已准备目录：%s、%s\n' "$STATE_DIR" "$BACKUP_DIR"
 
     # 5. 生成 updater.env（已存在绝不覆盖；robot.env 永不触碰）。
     if [[ -e "$ENV_DEST" ]]; then
         printf '保留现有配置，未覆盖：%s\n' "$ENV_DEST"
     else
         install -m 0644 -- "${packaging_dir}/updater.env.example" "$ENV_DEST"
-
-        # 尝试按语音系统的 install/.voicews_profile 自动填 profile，
-        # 只接受 wheel 与 two_feet 两个已知值。
         profile_value=""
         for candidate in \
             "${INSTALL_DIR}/install/.voicews_profile" \
@@ -189,14 +229,13 @@ main() {
                 warn "install/.voicews_profile 内容不是已知 profile，已忽略，请手工核对 VOICEWS_PROFILE"
                 ;;
         esac
-
         if [[ "$ROBOT_USER" != "hoson" ]]; then
             sed -i "s/^VOICEWS_ROBOT_USER=.*/VOICEWS_ROBOT_USER=${ROBOT_USER}/" "$ENV_DEST"
         fi
         if (( user_exists == 1 )); then
             chown -- "${ROBOT_USER}:${ROBOT_USER}" "$ENV_DEST"
         fi
-        printf '已生成配置（请填写发布服务器等占位符）：%s\n' "$ENV_DEST"
+        printf '已生成配置（请把预置服务器占位符换成实际 IP）：%s\n' "$ENV_DEST"
     fi
 
     # 6. 桌面图标：复制到机器人用户的桌面与应用目录并加执行位。
@@ -210,7 +249,6 @@ main() {
                 "${desktop_dir}/voice-updater.desktop"
             chmod +x -- "${desktop_dir}/voice-updater.desktop"
         done
-        # 让新建的 applications 目录属主正确（Desktop 一般已存在）。
         chown -- "${ROBOT_USER}:${ROBOT_USER}" \
             "${robot_home}/.local/share/applications" 2>/dev/null || true
         printf '已安装桌面图标「语音系统更新」\n'
@@ -218,20 +256,16 @@ main() {
         warn "无法确定机器人用户主目录，跳过桌面图标安装"
     fi
 
-    # 7. 收尾说明：只读密钥放置与启动方式（不读取、不覆盖现有密钥）。
+    # 7. 收尾说明。
     printf '\n安装完成。后续步骤：\n'
-    if [[ -e "$KEY_DEST" ]]; then
-        printf '  1. 只读拉取密钥已存在，未做任何修改：%s\n' "$KEY_DEST"
-        printf '     请确认其权限为 0600、属主为 %s。\n' "$ROBOT_USER"
-    else
-        printf '  1. 把只读拉取密钥放到：%s\n' "$KEY_DEST"
-        printf '     然后执行：sudo chown %s:%s %s && sudo chmod 0600 %s\n' \
-            "$ROBOT_USER" "$ROBOT_USER" "$KEY_DEST" "$KEY_DEST"
-    fi
-    printf '  2. 核对配置：%s（发布服务器占位符、profile、变体）\n' "$ENV_DEST"
-    printf '  3. 启动方式：双击桌面图标「语音系统更新」，或以普通用户运行：\n'
+    printf '  1. 核对配置：%s\n' "$ENV_DEST"
+    printf '     把 VOICEWS_PULL_SERVERS 的占位符换成发布服务器 IP'
+    printf '（也可以不填，现场在界面里手动输入 IP）。\n'
+    printf '  2. 启动方式：双击桌面图标「语音系统更新」，或以普通用户运行：\n'
     printf '       /bin/bash /opt/robot/updater/launch_ui.sh\n'
     printf '     界面只监听 http://127.0.0.1:8765\n'
+    printf '  3. 在界面里选择服务器 IP、输入服务器密码点「连接服务器」，\n'
+    printf '     连接成功后点「一键更新到最新版本」即可；密码不保存、不需要配置密钥。\n'
 }
 
 main "$@"

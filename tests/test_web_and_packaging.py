@@ -36,6 +36,9 @@ class TestWebApi(unittest.TestCase):
         code, html = self._get("/")
         self.assertEqual(code, 200)
         self.assertIn("一键更新到最新版本", html)
+        self.assertIn("连接服务器", html)
+        self.assertIn('type="password"', html)
+        self.assertIn("conn-preset", html)
         self.assertIn(self.server.token, html)
         code, body = self._get("/api/status")
         status = json.loads(body)
@@ -53,6 +56,20 @@ class TestWebApi(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 403)
 
         req.add_header("X-Updater-Token", self.server.token)
+        # Connect first (mock: any non-empty password), then check.
+        conn_req = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}/api/connect",
+            data=json.dumps({"host": "192.0.2.10", "user": "ubuntu",
+                             "port": 22, "password": "topsecret-pw"}).encode(),
+            method="POST",
+            headers={"Content-Type": "application/json",
+                     "X-Updater-Token": self.server.token},
+        )
+        with urllib.request.urlopen(conn_req, timeout=5) as resp:
+            self.assertEqual(resp.status, 200)
+            body = resp.read().decode("utf-8")
+        self.assertTrue(json.loads(body)["connection"]["connected"])
+        self.assertNotIn("topsecret-pw", body)
         with urllib.request.urlopen(req, timeout=5) as resp:
             self.assertEqual(resp.status, 202)
         # check runs in a thread; poll until READY
@@ -77,6 +94,27 @@ class TestWebApi(unittest.TestCase):
         code, body = self._get("/api/logs")
         self.assertEqual(code, 200)
         self.assertIn("诊断日志", body)
+        self.assertNotIn("topsecret-pw", body)
+
+    def test_connect_empty_password_and_disconnect(self):
+        def post(path, payload):
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{self.port}{path}",
+                data=json.dumps(payload).encode(), method="POST",
+                headers={"Content-Type": "application/json",
+                         "X-Updater-Token": self.server.token})
+            return urllib.request.urlopen(req, timeout=5)
+
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            post("/api/connect", {"host": "192.0.2.10", "user": "ubuntu",
+                                  "port": 22, "password": ""})
+        self.assertEqual(ctx.exception.code, 400)
+        with post("/api/disconnect", {}) as resp:
+            status = json.loads(resp.read().decode("utf-8"))
+        self.assertFalse(status["connection"]["connected"])
+        code, body = self._get("/api/connection")
+        self.assertEqual(code, 200)
+        self.assertFalse(json.loads(body)["connected"])
 
     def test_non_loopback_bind_rejected(self):
         engine = UpdaterEngine(Config(), mode="mock", sleep=lambda s: None)
@@ -91,6 +129,7 @@ class TestPackaging(unittest.TestCase):
             "packaging/launch_ui.sh",
             "packaging/install_updater.sh",
             "packaging/uninstall_updater.sh",
+            "packaging/build_executable.sh",
         ]
         for script in scripts:
             proc = subprocess.run(["bash", "-n", str(ROOT / script)],
@@ -110,7 +149,9 @@ class TestPackaging(unittest.TestCase):
     def test_no_forbidden_substrings_in_launch_paths(self):
         from voicews_updater.util import FORBIDDEN_CMDLINE_SUBSTRINGS
         for rel in ("packaging/launch_ui.sh", "packaging/voice-updater.desktop",
-                    "packaging/voicews-updater-apply"):
+                    "packaging/voicews-updater-apply",
+                    "packaging/build_executable.sh",
+                    "packaging/install_updater.sh"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             for bad in FORBIDDEN_CMDLINE_SUBSTRINGS:
                 self.assertNotIn(bad, text, f"{rel} contains forbidden substring")

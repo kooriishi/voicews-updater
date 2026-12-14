@@ -4,6 +4,7 @@ Examples:
     python3 -m voicews_updater --mock
     python3 -m voicews_updater --mock --mock-scenario=health_fail
     python3 -m voicews_updater --dry-run --sandbox-root /tmp/voicews-sandbox
+    voicews-updater --self-install     # 单个可执行文件自安装
     python3 -m voicews_updater serve --config /opt/robot/state/updater.env
     python3 -m voicews_updater check
     python3 -m voicews_updater update --local /media/hoson/USB/release
@@ -16,12 +17,14 @@ import argparse
 import fcntl
 import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
 from . import __version__
 from .config import load_config
 from .engine import MOCK_SCENARIOS, UpdaterEngine
+from .resources import extract_resources, self_executable_path
 from .state import BusyError
 from .web import UpdaterServer
 
@@ -55,6 +58,10 @@ def build_parser() -> argparse.ArgumentParser:
                         help="update 时从本地/U盘目录更新")
     parser.add_argument("--backup", metavar="NAME",
                         help="rollback 时指定备份名称（默认最新一份）")
+    parser.add_argument("--self-install", action="store_true",
+                        help="自安装：提取打包资源并安装到机器人"
+                             "（以 sudo 运行时直接安装，普通用户运行时"
+                             "给出下一步命令）")
     parser.add_argument("--lock-file",
                         help="单实例锁文件（默认运行时目录下 voicews-updater.lock）")
     return parser
@@ -97,8 +104,47 @@ class SingleInstance:
                 self._handle = None
 
 
+def self_install() -> int:
+    """Install from the single-file executable.
+
+    Extracts the bundled packaging resources; as root it runs the
+    installer directly, as a normal user it prints the sudo command.
+    """
+    exe = self_executable_path()
+    is_root = hasattr(os, "geteuid") and os.geteuid() == 0
+    if is_root:
+        dest = Path("/tmp/voicews-updater-packaging")
+    else:
+        data_home = os.environ.get("XDG_DATA_HOME") or str(
+            Path.home() / ".local" / "share")
+        dest = Path(data_home) / "voicews-updater" / "packaging"
+    try:
+        extract_resources(dest)
+    except (OSError, ValueError) as exc:
+        print(f"提取打包资源失败：{exc}", file=sys.stderr)
+        return 1
+    install_script = dest / "install_updater.sh"
+    if exe is None:
+        print("当前是源码运行方式，请直接运行：")
+        print(f"  sudo bash {install_script}")
+        return 0
+    if is_root:
+        print(f"正在安装 voicews-updater {__version__} …")
+        proc = subprocess.run(
+            ["/bin/bash", str(install_script), "--executable", str(exe)])
+        return proc.returncode
+    print("已提取安装资源到：" + str(dest))
+    print("请运行下面这条命令完成安装（会安装桌面图标与特权 helper）：")
+    print(f"  sudo bash {install_script} --executable {exe}")
+    print("安装后双击桌面图标「语音系统更新」，选择服务器 IP、"
+          "输入密码连接即可一键更新。")
+    return 0
+
+
 def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
+    if args.self_install:
+        return self_install()
     mode = "mock" if args.mock else ("dry-run" if args.dry_run else "normal")
 
     if mode == "normal" and hasattr(os, "geteuid") and os.geteuid() == 0:

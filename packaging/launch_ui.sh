@@ -1,5 +1,5 @@
 #!/bin/bash
-# 语音系统更新本地 Web UI 启动脚本（版本 0.1.0）
+# 语音系统更新本地 Web UI 启动脚本（版本 0.2.0）
 #
 # 以普通用户（机器人用户）运行：若 127.0.0.1:8765 已有服务响应，
 # 直接打开浏览器复用现有服务；否则在后台启动服务，等待端口可用后
@@ -8,6 +8,7 @@
 set -euo pipefail
 
 UPDATER_DIR=/opt/robot/updater
+EXECUTABLE="${UPDATER_DIR}/voicews-updater"
 CONFIG_FILE=/opt/robot/state/updater.env
 UI_URL=http://127.0.0.1:8765
 STATUS_URL=http://127.0.0.1:8765/api/status
@@ -18,9 +19,13 @@ err() {
     printf '错误：%s\n' "$*" >&2
 }
 
-# 用 python3 探测状态接口（curl 可能不存在，不依赖它）。
-# 收到任意 HTTP 响应（含错误状态码）都说明已有服务在监听。
+# 探测状态接口（不依赖 curl）。收到任意 HTTP 响应（含错误状态码）
+# 都说明已有服务在监听。没有 python3 时退回 bash 的 /dev/tcp。
 service_responding() {
+    if ! command -v python3 >/dev/null 2>&1; then
+        (exec 3<>/dev/tcp/127.0.0.1/8765) 2>/dev/null
+        return $?
+    fi
     python3 -c '
 import sys
 import urllib.error
@@ -59,8 +64,8 @@ main() {
         err "请以普通用户运行，不要以 root 启动更新界面"
         return 1
     fi
-    if ! command -v python3 >/dev/null 2>&1; then
-        err "未找到 python3，无法启动更新界面"
+    if [[ ! -x "$EXECUTABLE" ]] && ! command -v python3 >/dev/null 2>&1; then
+        err "未找到可执行文件 $EXECUTABLE，也没有 python3，无法启动更新界面"
         return 1
     fi
 
@@ -79,11 +84,17 @@ main() {
     fi
 
     mkdir -p -- "$LOG_DIR"
-    (
-        cd -- "$UPDATER_DIR"
-        PYTHONPATH="$UPDATER_DIR" nohup python3 -m voicews_updater serve \
+    if [[ -x "$EXECUTABLE" ]]; then
+        # 单个可执行文件形态（PyInstaller 二进制或 zipapp）。
+        nohup "$EXECUTABLE" serve \
             --config "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
-    )
+    else
+        (
+            cd -- "$UPDATER_DIR"
+            PYTHONPATH="$UPDATER_DIR" nohup python3 -m voicews_updater serve \
+                --config "$CONFIG_FILE" >>"$LOG_FILE" 2>&1 &
+        )
+    fi
 
     # 最多等待约 10 秒（20 次 × 0.5 秒）。
     for (( attempt = 1; attempt <= 20; attempt++ )); do
