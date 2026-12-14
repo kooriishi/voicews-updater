@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=语音系统更新
+Comment=检查并安装机器人语音系统更新
+Exec=/bin/bash /opt/robot/updater/launch_ui.sh
+Terminal=false
+Categories=Utility;
+Icon=system-software-update

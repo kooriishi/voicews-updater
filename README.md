@@ -1,0 +1,305 @@
+# 语音系统一键更新工具（voicews-updater）
+
+版本：0.1.0
+
+机器人语音系统的一键更新工具：现场人员双击桌面图标「语音系统更新」，
+在本地浏览器页面中检查新版本、确认更新，工具自动完成下载校验、
+备份、停服务、应用新版本、启动与健康检查；失败时自动回滚到更新前备份。
+
+- 纯 Python 3.10+ 标准库实现，无第三方依赖。
+- 本地 Web UI 只监听 `127.0.0.1:8765`，不对外开放。
+- 语音系统默认安装目录：`/opt/robot/current/voice_system`
+- 状态目录：`/opt/robot/state`；备份目录：`/opt/robot/backup`
+- 下载暂存目录：`/tmp/voice_system_deploy_hoson`
+- 语音服务：用户级 systemd 服务 `robot-voice`
+- 机器人用户默认 `hoson`，可通过配置修改。
+
+## 功能概览
+
+- 检查发布服务器上是否有新版本，并展示版本信息。
+- 一键更新：下载到暂存目录并校验完整性后，才停止语音服务。
+- 更新前自动备份当前语音系统，默认保留最近 2 份。
+- 受保护文件白名单：日志、导览草稿/发布/检查点等文件在更新与回滚时
+  不被覆盖、不被删除（见「安全机制」）。
+- 更新后健康检查；不通过时自动回滚到更新前备份并重新拉起服务。
+- 导览互斥：导览进行中不允许更新；导览状态未知时明确提示并阻止更新，
+  不会假装空闲。
+- 开发机 mock 模式与 dry-run 沙箱模式，便于无机器人环境联调界面与流程。
+
+## 架构
+
+```text
+桌面图标「语音系统更新」
+  └─ /bin/bash /opt/robot/updater/launch_ui.sh（普通用户运行）
+       ├─ 已有服务响应 127.0.0.1:8765/api/status → 直接打开浏览器复用
+       └─ 否则后台启动 python3 -m voicews_updater serve
+            --config /opt/robot/state/updater.env
+            （工作目录 /opt/robot/updater，日志在
+              ~/.cache/voicews-updater/launch.log）
+
+本地 Web UI（只监听 127.0.0.1:8765）
+  └─ Python 后端（标准库）
+       ├─ 只读拉取：ssh/rsync + 只读密钥，从发布服务器拉取到暂存目录
+       ├─ 导览互斥检查、磁盘空间检查、下载完整性校验
+       ├─ 停/启用户级 systemd 服务 robot-voice
+       └─ 特权操作经 sudo 调用受限 helper：
+            /usr/local/libexec/voicews-updater-apply
+            （子命令与路径全部白名单，见 packaging/voicews-updater-apply）
+```
+
+特权边界：Web UI 与后端始终以普通用户运行；只有备份、应用、回滚、
+清理旧备份四类文件同步操作经 sudo 交给 helper。sudoers 只放行
+helper 这一个程序（见 `packaging/voicews-updater.sudoers`），
+helper 内部写死安装/备份/状态目录并严格校验参数，
+调用方无法借它读写白名单之外的路径。
+
+## 开发机运行（mock / dry-run）
+
+在项目根目录执行，无需机器人与发布服务器：
+
+```bash
+# mock 模式：模拟有新版本
+python3 -m voicews_updater --mock
+
+# mock 场景：health_fail（更新后健康检查失败，走自动回滚演示）
+python3 -m voicews_updater --mock-scenario=health_fail
+
+# 其余 mock 场景：
+#   --mock-scenario=new_version   有新版本
+#   --mock-scenario=up_to_date    已是最新
+#   --mock-scenario=tour_busy     导览进行中，更新被阻止
+#   --mock-scenario=offline       发布服务器不可达
+#   --mock-scenario=health_fail   健康检查失败
+
+# dry-run 沙箱：全部文件操作落在沙箱目录内，不触碰真实安装目录
+python3 -m voicews_updater --dry-run --sandbox-root /tmp/voicews-sandbox
+
+# 运行测试
+python3 -m unittest discover -s tests -v
+```
+
+机器人上的正式入口（由启动脚本调用，一般不手工执行）：
+
+```bash
+python3 -m voicews_updater serve --config /opt/robot/state/updater.env
+```
+
+## 机器人安装步骤
+
+### 1. 发布服务器端：配置只读拉取密钥
+
+为每台机器人（或每批机器人）准备一对专用 SSH 密钥，公钥写入发布
+服务器的 `authorized_keys`，并用 `rrsync -ro` 把该密钥限制为
+只能只读拉取发布根目录。示例（占位符按实际环境替换）：
+
+```text
+command="rrsync -ro /media/ubuntu/DATA/voicews_release",no-agent-forwarding,no-port-forwarding,no-pty,no-user-rc,no-X11-forwarding ssh-ed25519 <public-key> voicews-pull
+```
+
+说明：
+
+- `rrsync` 为 rsync 自带的受限脚本，通常位于发布服务器的
+  `/usr/bin/rrsync`；若不在默认路径，`command=` 中写其绝对路径。
+- 如机器人来源地址固定，可再加 `from="<robot-source-address>"`
+  限制来源。
+- 该密钥只能读发布目录，不能登录 shell、不能写服务器；
+  即使机器人侧密钥泄露，影响也限于发布包只读泄露。
+
+### 2. 机器人端：放置只读拉取密钥
+
+把上一步的只读密钥放到固定位置，权限 0600、属主为机器人用户：
+
+```bash
+sudo install -d -m 0700 /opt/robot/.ssh
+# 将只读密钥文件复制到 /opt/robot/.ssh/voicews_pull_key 后执行：
+sudo chown hoson:hoson /opt/robot/.ssh/voicews_pull_key
+sudo chmod 0600 /opt/robot/.ssh/voicews_pull_key
+```
+
+### 3. 运行安装脚本
+
+```bash
+sudo bash packaging/install_updater.sh
+```
+
+机器人用户不是 `hoson` 时，先指定再运行：
+
+```bash
+sudo VOICEWS_ROBOT_USER=<robot-user> bash packaging/install_updater.sh
+```
+
+安装脚本会：
+
+- 把项目复制到 `/opt/robot/updater`（排除 `__pycache__` 与 `.git`）；
+- 安装特权 helper 到 `/usr/local/libexec/voicews-updater-apply`
+  （root:root，0755）；
+- 安装 sudoers 到 `/etc/sudoers.d/voicews-updater`（0440，
+  并用 `visudo -cf` 校验，校验失败则删除并报错）；
+- 创建 `/opt/robot/state`、`/opt/robot/backup`、`/opt/robot/.ssh`
+  （0700，属主为机器人用户；用户不存在时警告但继续，
+  创建用户后请重跑安装脚本）；
+- 在 `/opt/robot/state/updater.env` 不存在时由
+  `packaging/updater.env.example` 生成，并尝试按语音系统的
+  `install/.voicews_profile` 自动填入 `VOICEWS_PROFILE`
+  （`wheel` / `two_feet`）；已存在则不覆盖；
+- 把桌面图标「语音系统更新」复制到机器人用户的 `~/Desktop` 与
+  `~/.local/share/applications` 并加执行位。
+
+注意：以 snapshot 方式分发本仓库时不保留脚本执行位，
+安装脚本统一用 `/bin/bash` 调用并在安装时给脚本补上执行位，
+桌面图标的 `Exec` 同样用 `/bin/bash` 调用启动脚本，
+因此无需手工 `chmod`。
+
+安装脚本绝不覆盖：现有的 `robot.env`、现有的 `updater.env`、
+已放置的只读拉取密钥。
+
+### 4. 填写 updater.env
+
+编辑 `/opt/robot/state/updater.env`，至少核对：
+
+- `VOICEWS_PROFILE`：机型 profile（`wheel` 或 `two_feet`）；
+- `VOICEWS_VARIANT`：发布变体（默认 `voicews-cad`，
+  固定在配置中，界面内不切换）；
+- `VOICEWS_PULL_SERVERS`：发布服务器，如
+  `ubuntu@<release-server>`，把占位符换成实际主机名；
+- `VOICEWS_RELEASE_ROOT`：发布根目录
+  （默认 `/media/ubuntu/DATA/voicews_release`）；
+- `VOICEWS_PULL_KEY`、`VOICEWS_ROBOT_USER` 及各目录路径。
+
+### 5. 启动
+
+双击桌面图标「语音系统更新」，或以普通用户运行：
+
+```bash
+/bin/bash /opt/robot/updater/launch_ui.sh
+```
+
+启动脚本先探测 `127.0.0.1:8765/api/status`：已有服务则直接打开
+浏览器复用；否则后台启动服务、等待最多 10 秒端口可用后打开浏览器
+（优先 Chrome/Chromium 的 `--app` 窗口，回退 `xdg-open`）。
+重复双击不会启动第二个服务。启动脚本拒绝以 root 运行。
+
+### 卸载
+
+```bash
+sudo bash packaging/uninstall_updater.sh
+```
+
+删除 helper、sudoers、桌面图标与 `/opt/robot/updater`；
+保留 `/opt/robot/state`（含 `updater.env`）、备份与语音系统本身。
+只有加 `--purge-env` 时才删除 `updater.env`。
+
+## 更新流程与安全机制
+
+1. **检查更新**：用只读密钥从发布服务器读取版本信息；
+   服务器不可达时明确提示离线，不进入更新。
+2. **互斥与前置检查**：导览进行中（活动中或暂停中）阻止更新；
+   语音服务未运行时视为可安全更新；导览状态无法确认时界面明确
+   提示「状态未知」，不假装空闲（默认警告后可继续，把
+   `VOICEWS_TOUR_CHECK=strict` 可改为未知时也阻止更新）。同时检查
+   暂存/安装所在磁盘可用空间（默认至少 5 GB）。
+3. **先下载校验，后停服务**：新版本先完整下载到暂存目录
+   `/tmp/voice_system_deploy_hoson` 并校验完整性；
+   下载或校验失败时语音服务保持运行、现行版本不受影响。
+4. **停服务并备份**：校验通过后才停止用户级 systemd 服务
+   `robot-voice`，再经 helper（或直接）把当前语音系统备份到
+   `/opt/robot/backup`，并把
+   `/opt/robot/state/robot.env` 与 `config/tour` 目录另存到
+   对应的 `<backup_name>.meta/` 供核对；备份默认保留最近 2 份，
+   更旧的由 helper 的 `prune-backups` 清理。
+5. **应用新版本**：经 helper 把暂存内容同步到
+   `/opt/robot/current/voice_system`，
+   修正属主并给顶层脚本加执行位。
+6. **启动与健康检查**：重新启动 `robot-voice`，在超时
+   （默认 60 秒）内做健康检查。
+7. **失败自动回滚**：应用或健康检查失败时，经 helper 回滚到
+   更新前备份并重新拉起服务，界面明确报告已回滚及失败原因。
+
+受保护白名单（更新与回滚同步时既不覆盖也不删除）：
+
+- `/logs/`、`/log/`、`/.rsync-partial/`
+- `/voice_system_*.tar.gz`
+- `/config/tour/tour_drafts.json`
+- `/config/tour/tour_publications.json*`
+- `/config/tour/tour_task_checkpoint.json*`
+
+特权 helper 的参数校验：备份名只允许字母、数字、点、下划线、
+连字符，长度不超过 128，不含 `..`，不以 `.` 或 `-` 开头；
+暂存目录拒绝含 `..` 的参数，必须是已存在的非符号链接目录，
+且 `realpath` 后位于白名单前缀
+（`/tmp/voice_system_deploy_`、`/tmp/voicews-updater-stage`、
+`/opt/robot/updater/stage`）之内；目标路径必须位于写死目录内，
+符号链接目标一律拒绝；非 root 直接运行 helper 会报错退出。
+
+## 验收清单
+
+开发机：
+
+- [ ] `python3 -m voicews_updater --mock` 能打开界面并显示有新版本。
+- [ ] `--mock-scenario=up_to_date` 显示已是最新，不提供更新。
+- [ ] `--mock-scenario=tour_busy` 时更新被阻止并说明原因。
+- [ ] `--mock-scenario=offline` 时明确提示离线，服务不受影响。
+- [ ] `--mock-scenario=health_fail` 时演示自动回滚并报告结果。
+- [ ] `--dry-run --sandbox-root /tmp/voicews-sandbox` 的全部文件
+      操作只落在沙箱内。
+- [ ] `python3 -m unittest discover -s tests -v` 全部通过。
+- [ ] 所有 shell 脚本通过 `bash -n` 语法校验。
+
+机器人实机：
+
+- [ ] `sudo bash packaging/install_updater.sh` 成功；
+      `visudo -cf /etc/sudoers.d/voicews-updater` 通过。
+- [ ] helper 为 root:root 0755；sudoers 为 0440；
+      `/opt/robot/state`、`/opt/robot/backup`、`/opt/robot/.ssh`
+      为 0700 且属主为机器人用户。
+- [ ] 只读拉取密钥在 `/opt/robot/.ssh/voicews_pull_key`，
+      权限 0600；用它只能只读拉取发布目录，不能登录发布服务器。
+- [ ] `updater.env` 已填实际发布服务器、profile 与变体；
+      重跑安装脚本不覆盖已有 `updater.env`、`robot.env` 与密钥。
+- [ ] 双击桌面图标能打开界面；再次双击复用已有服务、不重复启动；
+      界面只监听 `127.0.0.1:8765`（可用 `ss -ltn` 核对）。
+- [ ] 有新版本时完整走通：下载校验 → 备份 → 停服务 → 应用 →
+      启动 → 健康检查通过 → 界面报告新版本。
+- [ ] 更新后受保护白名单文件（日志、导览草稿/发布/检查点）
+      内容与更新前一致。
+- [ ] 备份目录只保留最近 2 份 `voice_system_*` 及其 `.meta`。
+- [ ] 导览进行中点更新被阻止；导览状态未知时明确提示并阻止。
+- [ ] 断网或发布服务器不可达时明确提示，且语音服务保持运行。
+- [ ] 人为制造健康检查失败时自动回滚到更新前版本并恢复服务。
+- [ ] 卸载脚本删除 helper/sudoers/图标/更新工具目录，
+      且保留状态、备份与语音系统。
+
+## 已知限制与实机联调需确认项
+
+- 首版 profile 默认 `wheel`，并支持 `two_feet`（安装时可由
+  `install/.voicews_profile` 自动识别）；实机需确认目标机器的
+  profile 与发布包是否匹配。
+- 发布变体固定在 `updater.env` 的 `VOICEWS_VARIANT` 中，
+  界面内不提供变体切换；换变体需改配置后重启更新服务。
+- 只读拉取密钥是否已在发布服务器端按 `rrsync -ro` 配置、
+  机器人端密钥是否已放置且权限 0600，实机联调前需逐项确认；
+  未配置时检查更新会失败并提示离线/不可达。
+- 离线 U 盘更新方式保留为兜底，本工具不替代它；
+  无网络现场仍按原 U 盘流程操作。
+- `dog` 机型未纳入首版，不要在 dog 机型上使用本工具更新。
+- 实机联调还需确认：用户级 systemd 服务名 `robot-voice` 与
+  机器人用户一致；安装/状态/备份/暂存路径与现场布局一致；
+  发布根目录的版本目录结构与变体命名与工具预期一致；
+  健康检查判据与 60 秒超时是否足够；导览状态的判定来源可靠；
+  桌面环境与浏览器（Chrome/Chromium 或 `xdg-open`）可用；
+  机器人与发布服务器均已安装 rsync（服务器端含 `rrsync`）。
+
+## 目录说明
+
+```text
+voicews_updater/            Python 源码（标准库实现）
+tests/                      单元测试
+packaging/
+  voicews-updater-apply     受限特权 helper（安装到 /usr/local/libexec/）
+  voicews-updater.sudoers   sudoers 模板（安装到 /etc/sudoers.d/）
+  voice-updater.desktop     桌面图标「语音系统更新」
+  launch_ui.sh              界面启动脚本（普通用户运行）
+  updater.env.example       配置示例
+  install_updater.sh        安装脚本（sudo bash 调用）
+  uninstall_updater.sh      卸载脚本（sudo bash 调用）
+```

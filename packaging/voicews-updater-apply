@@ -1,0 +1,429 @@
+#!/bin/bash
+# voicews-updater 受限特权 helper（版本 0.1.0）
+#
+# 本脚本只接受白名单子命令，且所有目标路径均写死在下方常量中，
+# 调用方无法通过参数改写安装、备份或状态目录。普通用户通过 sudoers
+# 中的单条 NOPASSWD 规则以 root 身份调用本脚本；直接以非 root 运行
+# 会报错退出。
+#
+# 安装时可改：如机器人用户不是 hoson，安装脚本会改写下方 ROBOT_USER
+# 一行（也可由管理员手工修改后重新安装到 /usr/local/libexec/）。
+# 其余目录常量如需变更，必须同步修改 sudoers 之外的部署约定并重新评审，
+# 不要仅靠环境变量覆盖——本脚本故意不读取任何环境变量来决定路径。
+set -euo pipefail
+
+INSTALL_DIR=/opt/robot/current/voice_system
+BACKUP_DIR=/opt/robot/backup
+STATE_DIR=/opt/robot/state
+ROBOT_USER=hoson
+
+# 受保护白名单：rsync 同步时既不覆盖也不删除以下相对路径。
+# --delete 只删除接收端多余文件；被 --exclude 命中的接收端文件
+# 在未使用 --delete-excluded 时受保护，不会被删除。
+RSYNC_EXCLUDES=(
+    --exclude='/logs/'
+    --exclude='/log/'
+    --exclude='/.rsync-partial/'
+    --exclude='/voice_system_*.tar.gz'
+    --exclude='/config/tour/tour_drafts.json'
+    --exclude='/config/tour/tour_publications.json*'
+    --exclude='/config/tour/tour_task_checkpoint.json*'
+)
+
+err() {
+    printf '错误：%s\n' "$*" >&2
+}
+
+usage() {
+    cat >&2 <<'EOF'
+用法：
+  voicews-updater-apply backup <backup_name>
+  voicews-updater-apply apply <stage_dir>
+  voicews-updater-apply rollback <backup_name>
+  voicews-updater-apply prune-backups [keep]
+说明：
+  backup_name 只允许字母、数字、点、下划线和连字符，长度不超过 128，
+  不得包含 ..，不得以 . 或 - 开头。
+  stage_dir 必须是已存在的非符号链接目录，且 realpath 后位于白名单前缀内。
+  keep 为 1 到 10 的整数，默认 2；prune-backups 只清理
+  voice_system_* 命名的备份（更新器生成的备份均为此格式）。
+EOF
+}
+
+# ---- 参数校验（可被 source 后单独测试；失败返回非零并输出中文错误） ----
+
+validate_backup_name() {
+    local name="${1-}"
+    if [[ -z "$name" ]]; then
+        err "备份名称不能为空"
+        return 1
+    fi
+    if (( ${#name} > 128 )); then
+        err "备份名称长度不能超过 128"
+        return 1
+    fi
+    if [[ "$name" == *".."* ]]; then
+        err "备份名称不得包含 .."
+        return 1
+    fi
+    if [[ "$name" == .* || "$name" == -* ]]; then
+        err "备份名称不得以 . 或 - 开头"
+        return 1
+    fi
+    if [[ ! "$name" =~ ^[A-Za-z0-9._-]+$ ]]; then
+        err "备份名称只允许字母、数字、点、下划线和连字符"
+        return 1
+    fi
+    return 0
+}
+
+validate_keep() {
+    local keep="${1-}"
+    if [[ ! "$keep" =~ ^[0-9]+$ ]]; then
+        err "keep 必须是 1 到 10 的整数"
+        return 1
+    fi
+    if (( ${#keep} > 2 )); then
+        err "keep 必须是 1 到 10 的整数"
+        return 1
+    fi
+    # 10# 防止 08、09 被当作八进制。
+    if (( 10#$keep < 1 || 10#$keep > 10 )); then
+        err "keep 必须是 1 到 10 的整数"
+        return 1
+    fi
+    return 0
+}
+
+# 校验 stage_dir；成功时把 realpath 结果输出到 stdout，失败返回非零。
+validate_stage_dir() {
+    local stage="${1-}"
+    local real
+    if [[ -z "$stage" ]]; then
+        err "stage_dir 不能为空"
+        return 1
+    fi
+    if [[ "$stage" == *".."* ]]; then
+        err "stage_dir 不得包含 .."
+        return 1
+    fi
+    if [[ -L "$stage" ]]; then
+        err "stage_dir 本身不得是符号链接：$stage"
+        return 1
+    fi
+    if [[ ! -d "$stage" ]]; then
+        err "stage_dir 必须是已存在的目录：$stage"
+        return 1
+    fi
+    if ! real="$(realpath -- "$stage" 2>/dev/null)"; then
+        err "无法解析 stage_dir 的真实路径：$stage"
+        return 1
+    fi
+    case "$real" in
+        /tmp/voice_system_deploy_*)
+            ;;
+        /tmp/voicews-updater-stage|/tmp/voicews-updater-stage/*)
+            ;;
+        /opt/robot/updater/stage|/opt/robot/updater/stage/*)
+            ;;
+        *)
+            err "stage_dir 不在白名单前缀内：$real"
+            return 1
+            ;;
+    esac
+    printf '%s\n' "$real"
+    return 0
+}
+
+# 目标目录若已存在则不得是符号链接；不存在时创建。
+# 参数：目录路径、中文说明。创建后再次检查，防止竞态下被换成链接。
+ensure_target_dir() {
+    local dir="$1"
+    local label="$2"
+    if [[ -L "$dir" ]]; then
+        err "${label}不得是符号链接：$dir"
+        return 1
+    fi
+    if [[ -e "$dir" && ! -d "$dir" ]]; then
+        err "${label}已存在但不是目录：$dir"
+        return 1
+    fi
+    mkdir -p -- "$dir"
+    if [[ -L "$dir" || ! -d "$dir" ]]; then
+        err "${label}创建后校验失败：$dir"
+        return 1
+    fi
+    return 0
+}
+
+# 已存在的源目录不得是符号链接，且 realpath 后必须位于给定父目录内。
+# 参数：源目录、父目录、中文说明。成功时输出 realpath。
+validate_source_within() {
+    local src="$1"
+    local parent="$2"
+    local label="$3"
+    local real parent_real
+    if [[ -L "$src" ]]; then
+        err "${label}不得是符号链接：$src"
+        return 1
+    fi
+    if [[ ! -d "$src" ]]; then
+        err "${label}必须是已存在的目录：$src"
+        return 1
+    fi
+    if ! real="$(realpath -- "$src" 2>/dev/null)"; then
+        err "无法解析${label}的真实路径：$src"
+        return 1
+    fi
+    if ! parent_real="$(realpath -- "$parent" 2>/dev/null)"; then
+        err "无法解析父目录的真实路径：$parent"
+        return 1
+    fi
+    if [[ "$real" != "$parent_real"/* ]]; then
+        err "${label}不在允许目录内：$real"
+        return 1
+    fi
+    printf '%s\n' "$real"
+    return 0
+}
+
+require_root() {
+    if (( EUID != 0 )); then
+        err "本 helper 必须以 root 运行（请通过 sudo 调用）"
+        return 1
+    fi
+    return 0
+}
+
+require_rsync() {
+    if ! command -v rsync >/dev/null 2>&1; then
+        err "未找到 rsync，无法执行同步"
+        return 1
+    fi
+    return 0
+}
+
+# apply/rollback 后修正属主并给顶层脚本加执行位（存在才做）。
+fix_install_permissions() {
+    local script
+    if id -- "$ROBOT_USER" >/dev/null 2>&1; then
+        chown -R -- "$ROBOT_USER:$ROBOT_USER" "$INSTALL_DIR"
+    else
+        printf '警告：机器人用户 %s 不存在，跳过 chown\n' "$ROBOT_USER" >&2
+    fi
+    shopt -s nullglob
+    for script in "$INSTALL_DIR"/*.sh; do
+        if [[ -f "$script" && ! -L "$script" ]]; then
+            chmod +x -- "$script"
+        fi
+    done
+    shopt -u nullglob
+}
+
+do_backup() {
+    local name="$1"
+    local dest meta
+    validate_backup_name "$name"
+    require_rsync
+
+    if [[ -L "$INSTALL_DIR" ]]; then
+        err "安装目录不得是符号链接：$INSTALL_DIR"
+        return 1
+    fi
+    if [[ ! -d "$INSTALL_DIR" ]]; then
+        err "安装目录不存在，无法备份：$INSTALL_DIR"
+        return 1
+    fi
+    ensure_target_dir "$BACKUP_DIR" "备份目录"
+
+    dest="$BACKUP_DIR/$name"
+    meta="$BACKUP_DIR/${name}.meta"
+    if [[ -e "$dest" || -L "$dest" ]]; then
+        err "备份目标已存在，拒绝覆盖：$dest"
+        return 1
+    fi
+    if [[ -e "$meta" || -L "$meta" ]]; then
+        err "备份元数据目标已存在，拒绝覆盖：$meta"
+        return 1
+    fi
+
+    mkdir -- "$dest" "$meta"
+    # backup 不带 --delete：目标为新建空目录，只做完整复制。
+    if ! rsync -a "${RSYNC_EXCLUDES[@]}" -- "$INSTALL_DIR/" "$dest/"; then
+        err "备份同步失败，清理未完成的备份：$dest"
+        rm -rf -- "$dest" "$meta"
+        return 1
+    fi
+
+    # 元数据副本：状态目录的 robot.env 与导览配置目录，存在才复制。
+    # 这些文件在主同步中受白名单保护或位于安装目录之外，
+    # 单独保存以便人工核对或恢复；rollback 不会用它们覆盖现行文件。
+    if [[ -f "$STATE_DIR/robot.env" && ! -L "$STATE_DIR/robot.env" ]]; then
+        cp -a -- "$STATE_DIR/robot.env" "$meta/robot.env"
+    fi
+    if [[ -d "$INSTALL_DIR/config/tour" && ! -L "$INSTALL_DIR/config/tour" ]]; then
+        mkdir -p -- "$meta/config"
+        cp -a -- "$INSTALL_DIR/config/tour" "$meta/config/tour"
+    fi
+
+    # rsync -a 会保留源目录 mtime；刷新为备份完成时间，
+    # 保证 prune-backups 按创建时间排序而不是源目录时间。
+    touch -- "$dest" "$meta"
+    printf '备份完成：%s\n' "$dest"
+}
+
+do_apply() {
+    local stage_real="$1"
+    require_rsync
+    ensure_target_dir "$INSTALL_DIR" "安装目录"
+    # apply 带 --delete 同步暂存内容；白名单路径不覆盖、不删除。
+    rsync -a --delete "${RSYNC_EXCLUDES[@]}" -- "$stage_real/" "$INSTALL_DIR/"
+    fix_install_permissions
+    printf '已应用暂存版本到：%s\n' "$INSTALL_DIR"
+}
+
+do_rollback() {
+    local name="$1"
+    local src_real
+    validate_backup_name "$name"
+    require_rsync
+    ensure_target_dir "$BACKUP_DIR" "备份目录"
+    src_real="$(validate_source_within "$BACKUP_DIR/$name" "$BACKUP_DIR" "备份目录")"
+    ensure_target_dir "$INSTALL_DIR" "安装目录"
+    # rollback 带 --delete 恢复备份内容；白名单路径不覆盖、不删除。
+    rsync -a --delete "${RSYNC_EXCLUDES[@]}" -- "$src_real/" "$INSTALL_DIR/"
+    fix_install_permissions
+    printf '已回滚到备份：%s\n' "$src_real"
+}
+
+do_prune_backups() {
+    local keep="$1"
+    local keep_num=$((10#$keep))
+    local entry base meta
+    local -a candidates=()
+    local -a sorted=()
+    local line path
+    local index=0
+
+    validate_keep "$keep"
+    ensure_target_dir "$BACKUP_DIR" "备份目录"
+
+    shopt -s nullglob
+    for entry in "$BACKUP_DIR"/voice_system_*; do
+        base="$(basename -- "$entry")"
+        # 只处理真实目录，跳过符号链接、普通文件与 .meta 目录。
+        if [[ -L "$entry" || ! -d "$entry" ]]; then
+            continue
+        fi
+        if [[ "$base" == *.meta ]]; then
+            continue
+        fi
+        if ! validate_backup_name "$base" 2>/dev/null; then
+            continue
+        fi
+        candidates+=("$entry")
+    done
+    shopt -u nullglob
+
+    if (( ${#candidates[@]} <= keep_num )); then
+        printf '备份数量 %s 不超过保留数 %s，无需清理\n' "${#candidates[@]}" "$keep_num"
+        return 0
+    fi
+
+    # 按修改时间从新到旧排序；备份名不含空格或制表符（已校验）。
+    while IFS=$'\t' read -r _mtime path; do
+        sorted+=("$path")
+    done < <(
+        for entry in "${candidates[@]}"; do
+            printf '%s\t%s\n' "$(stat -c %Y -- "$entry")" "$entry"
+        done | sort -t "$(printf '\t')" -k1,1nr -k2,2r
+    )
+
+    for path in "${sorted[@]}"; do
+        index=$((index + 1))
+        if (( index <= keep_num )); then
+            continue
+        fi
+        base="$(basename -- "$path")"
+        # 删除前再次确认目标仍在写死的备份目录内且名称合法。
+        if [[ "$(dirname -- "$path")" != "$BACKUP_DIR" ]]; then
+            err "拒绝清理备份目录之外的路径：$path"
+            return 1
+        fi
+        validate_backup_name "$base"
+        if [[ -L "$path" || ! -d "$path" ]]; then
+            err "拒绝清理非目录或符号链接备份：$path"
+            return 1
+        fi
+        rm -rf -- "$path"
+        printf '已清理旧备份：%s\n' "$path"
+
+        meta="$BACKUP_DIR/${base}.meta"
+        if [[ -L "$meta" ]]; then
+            # 元数据是符号链接时只删链接本身，绝不跟随。
+            rm -f -- "$meta"
+            printf '已清理旧备份元数据链接：%s\n' "$meta"
+        elif [[ -d "$meta" ]]; then
+            rm -rf -- "$meta"
+            printf '已清理旧备份元数据：%s\n' "$meta"
+        fi
+    done
+}
+
+main() {
+    local cmd="${1-}"
+    local stage_real
+
+    case "$cmd" in
+        backup)
+            if (( $# != 2 )); then
+                err "backup 需要且只需要一个 backup_name 参数"
+                usage
+                return 1
+            fi
+            validate_backup_name "$2"
+            require_root
+            do_backup "$2"
+            ;;
+        apply)
+            if (( $# != 2 )); then
+                err "apply 需要且只需要一个 stage_dir 参数"
+                usage
+                return 1
+            fi
+            stage_real="$(validate_stage_dir "$2")"
+            require_root
+            do_apply "$stage_real"
+            ;;
+        rollback)
+            if (( $# != 2 )); then
+                err "rollback 需要且只需要一个 backup_name 参数"
+                usage
+                return 1
+            fi
+            validate_backup_name "$2"
+            require_root
+            do_rollback "$2"
+            ;;
+        prune-backups)
+            if (( $# > 2 )); then
+                err "prune-backups 最多接受一个 keep 参数"
+                usage
+                return 1
+            fi
+            validate_keep "${2-2}"
+            require_root
+            do_prune_backups "${2-2}"
+            ;;
+        *)
+            err "未知子命令：${cmd:-（空）}"
+            usage
+            return 1
+            ;;
+    esac
+}
+
+# 只有直接执行时才跑 main；被 source 时仅定义常量与校验函数，便于单测。
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    main "$@"
+fi
