@@ -40,7 +40,7 @@ def parse_ros_domain_id(bashrc_path):
         return None
     found = None
     for match in re.finditer(
-        r"^\s*(?:export\s+)?ROS_DOMAIN_ID=[^0-9\n]*([0-9]+)", text, re.MULTILINE
+        r"^[ \t]*export[ \t]+ROS_DOMAIN_ID=([0-9]+)", text, re.MULTILINE
     ):
         found = match.group(1)
     return found

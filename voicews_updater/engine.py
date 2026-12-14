@@ -22,6 +22,8 @@ from .fsync import list_backups, make_backup, prune_backups, seed_stage, sync_tr
 from .health import HealthChecker
 from .sources import Release, RsyncSource, SourceError, resolve_local_release
 from .state import BusyError, State, StateMachine
+from .verify import (VerifyEngine, core_failures, mock_report,
+                     verify_with_core_poll)
 from .util import is_safe_backup_name
 
 MOCK_SCENARIOS = ("new_version", "up_to_date", "tour_busy", "offline", "health_fail")
@@ -34,7 +36,7 @@ class UpdateError(RuntimeError):
 class UpdaterEngine:
     def __init__(self, config, mode="normal", mock_scenario="new_version",
                  sleep=time.sleep, mock_delay=0.15, health=None, source=None,
-                 connection=None):
+                 connection=None, verifier=None):
         if mode not in ("normal", "mock", "dry-run"):
             raise ValueError(f"未知模式：{mode}")
         if mock_scenario not in MOCK_SCENARIOS:
@@ -54,6 +56,10 @@ class UpdaterEngine:
             self.connection = ServerConnection(log=self.machine.log)
         self.source = source or RsyncSource(
             config, connection=self.connection, log=self.machine.log)
+        self.verifier = verifier or VerifyEngine(
+            config, sandbox=(mode == "dry-run"), log=self.machine.log)
+        self.verify_report = None
+        self._verify_running = False
         self.latest = None          # Release or None
         self.latest_error = None
         self._service = {"active": False, "label": "未知"}
@@ -108,6 +114,8 @@ class UpdaterEngine:
             and (self.mode == "dry-run" or self.connection.connected
                  or (latest and latest.get("source") == "local")),
             "can_rollback": bool(backups) and not snap["busy"],
+            "verify_report": self.verify_report,
+            "verify_running": self._verify_running,
         })
         return snap
 
@@ -135,6 +143,47 @@ class UpdaterEngine:
     def disconnect_server(self) -> dict:
         self.connection.disconnect()
         return self.status()
+
+    # ------------------------------------------------------------------
+    # post-update verification / system inspection (read-only)
+    # ------------------------------------------------------------------
+    def verify(self, expected_version=None) -> dict:
+        """Manual inspection; never changes services or config."""
+        with self.machine.begin_operation():
+            report = self._run_verify(expected_version=expected_version)
+            return report
+
+    def _run_verify(self, expected_version=None, poll_core=False) -> dict:
+        self._verify_running = True
+        self.machine.log("正在运行系统巡检（只读检查，不重启服务）…")
+        try:
+            if self.mode == "mock":
+                self._sleep(self._mock_delay)
+                report = mock_report(
+                    profile=self.config.profile,
+                    scenario=self.mock_scenario,
+                    deployed_version=self._mock_current)
+            elif poll_core and self.mode == "normal":
+                report = verify_with_core_poll(
+                    self.verifier,
+                    expected_version=expected_version,
+                    timeout=self.config.verify_poll_timeout,
+                    interval=self.config.verify_poll_interval,
+                    sleep=self._sleep,
+                    progress=lambda msg: self.machine.set_progress(95, msg))
+            else:
+                report = self.verifier.verify(
+                    expected_version=expected_version)
+            self.verify_report = report
+            counts = report["counts"]
+            self.machine.log(
+                f"系统巡检完成：总体 {report['overall_status']}"
+                f"（PASS {counts['pass']} / WARN {counts['warn']}"
+                f" / FAIL {counts['fail']}"
+                f" / SKIPPED {counts.get('skipped', 0)}）")
+            return report
+        finally:
+            self._verify_running = False
 
     # ------------------------------------------------------------------
     # check
@@ -291,12 +340,37 @@ class UpdaterEngine:
                 if not ok:
                     raise UpdateError(detail)
 
+                # Full inspection after the core health gate.  Only
+                # core-check failures (runtime deps, service, core
+                # processes, 8091 probe) roll back; non-core failures
+                # are reported in red but keep the new version.
+                self.machine.set_progress(
+                    96, "语音已恢复，正在运行更新后全量巡检…")
+                report = self._run_verify(
+                    expected_version=release.version, poll_core=True)
+                failures = core_failures(report)
+                if failures:
+                    raise UpdateError(
+                        "更新后核心巡检未通过：" + "；".join(
+                            f"{c['id']} {c['summary']}" for c in failures))
+
                 self.latest = release
                 self._refresh_after_change()
-                self.machine.transition(
-                    State.SUCCEEDED,
-                    f"更新成功！已升级到 {release.version}，语音系统已恢复正常，"
-                    "可以对机器人说唤醒词测试")
+                if report["overall_status"] == "FAIL":
+                    message = (
+                        f"更新完成，已升级到 {release.version}，语音核心功能"
+                        "正常；但巡检发现非核心问题（见下方巡检报告标红项），"
+                        "验收尚未全部通过，请按修复建议处理")
+                elif report["overall_status"] == "WARN":
+                    message = (
+                        f"更新成功！已升级到 {release.version}，语音系统已恢复"
+                        "正常；巡检有非阻断提醒（见巡检报告），"
+                        "可以对机器人说唤醒词测试")
+                else:
+                    message = (
+                        f"更新成功！已升级到 {release.version}，语音系统已恢复"
+                        "正常，巡检全部通过，可以对机器人说唤醒词测试")
+                self.machine.transition(State.SUCCEEDED, message)
                 self.machine.log(f"更新成功：{old_version} -> {release.version}")
             except Exception as exc:
                 message = str(exc) or exc.__class__.__name__
@@ -392,6 +466,7 @@ class UpdaterEngine:
                     raise UpdateError(f"找不到备份：{name}")
                 self._do_rollback(name)
                 self._refresh_after_change()
+                self._run_verify()
                 version, _ = current_version(self.config.install_dir)
                 self.machine.transition(
                     State.ROLLED_BACK,
@@ -568,6 +643,9 @@ class UpdaterEngine:
         self._mock_step(State.APPLYING, "正在安装新版本（模拟）…")
         self._mock_step(State.HEALTH_CHECKING, "正在重启语音服务并健康检查（模拟）…")
         if self.mock_scenario == "health_fail":
+            self.verify_report = mock_report(
+                profile=self.config.profile, scenario="health_fail",
+                deployed_version=target)
             self._mock_step(State.ROLLING_BACK, "健康检查未通过，正在自动回滚（模拟）…")
             self.machine.fail(
                 f"更新失败，已自动回滚至旧版本 {self._mock_current} 并恢复运行。"
@@ -576,13 +654,18 @@ class UpdaterEngine:
             )
             return
         self._mock_current = target
+        self.verify_report = mock_report(
+            profile=self.config.profile, scenario=self.mock_scenario,
+            deployed_version=target)
         self.latest = Release(
             version=target,
             info={"profile": self.config.profile, "commit": "b8d1059"},
             source="local" if source_type == "local" else "remote",
         )
         self.machine.transition(
-            State.SUCCEEDED, f"更新成功！已升级到 {target}（模拟），可以对机器人说唤醒词测试")
+            State.SUCCEEDED,
+            f"更新成功！已升级到 {target}（模拟）；巡检有非阻断提醒"
+            "（见巡检报告），可以对机器人说唤醒词测试")
         self.machine.log(f"更新成功（模拟）：-> {target}")
 
     def _mock_rollback(self):
@@ -603,6 +686,7 @@ class UpdaterEngine:
         cfg = self.config
         install = Path(cfg.install_dir)
         if (install / "start.sh").is_file():
+            self._ensure_sandbox_verify_fixture()
             return
         old_version, new_version = "20261210_165748", "20261214_103000"
         self._write_fixture_release(install, old_version, "old")
@@ -618,7 +702,11 @@ class UpdaterEngine:
         (logs / "voice_system.log").write_text("old log line\n", encoding="utf-8")
         cfg.state_dir.mkdir(parents=True, exist_ok=True)
         (cfg.state_dir / "robot.env").write_text(
-            "VOICEWS_LAUNCH_AUDIO_API=0\n", encoding="utf-8")
+            "VOICEWS_LAUNCH_AUDIO_API=0\n"
+            "TOUR_MAP_FILE=/var/lib/voicews/tour-map/snapshot.json\n"
+            "TOUR_LEGACY_TOPIC_DEBUG=true\n"
+            "TOUR_CAPABILITY_FILE=/var/lib/voicews/tour-config/capabilities.json\n"
+            "TOUR_MAP_AUTHORITY=true\n", encoding="utf-8")
         cfg.backup_dir.mkdir(parents=True, exist_ok=True)
         if cfg.bashrc_path:
             cfg.bashrc_path.parent.mkdir(parents=True, exist_ok=True)
@@ -628,7 +716,29 @@ class UpdaterEngine:
         latest = self._sandbox_release_root() / "releases" / "latest"
         if not latest.exists() and not latest.is_symlink():
             latest.symlink_to(new_version)
+        self._ensure_sandbox_verify_fixture()
         self.machine.log(f"已在沙箱构造模拟机器人与发布包：{cfg.sandbox_root}")
+
+    def _ensure_sandbox_verify_fixture(self):
+        """Files the inspection checks look for, inside the sandbox."""
+        cfg = self.config
+        media = Path(cfg.var_lib_dir) / "tour-media"
+        tour_map = Path(cfg.var_lib_dir) / "tour-map"
+        media.mkdir(parents=True, exist_ok=True)
+        tour_map.mkdir(parents=True, exist_ok=True)
+        catalog = media / "selected_catalog.json"
+        if not catalog.is_file():
+            catalog.write_text('{"selected": "fixture"}', encoding="utf-8")
+        for name in ("snapshot.json", "snapshot.json.types.json"):
+            target = tour_map / name
+            if not target.is_file():
+                target.write_text("{}", encoding="utf-8")
+        bringup = Path(cfg.home_dir) / "robot_public" / "bringup.sh"
+        bringup.parent.mkdir(parents=True, exist_ok=True)
+        if not bringup.is_file():
+            bringup.write_text(
+                "#!/bin/bash\nASR_SRV_SETUP=/fixture/local_setup.bash\n",
+                encoding="utf-8")
 
     def _write_fixture_release(self, directory: Path, version: str, marker: str):
         directory.mkdir(parents=True, exist_ok=True)
@@ -637,6 +747,8 @@ class UpdaterEngine:
         (directory / "start.sh").write_text(
             "#!/bin/bash\necho fixture voice system\n", encoding="utf-8")
         (directory / "stop.sh").write_text("#!/bin/bash\nexit 0\n", encoding="utf-8")
+        (directory / "switch_tour_link.sh").write_text(
+            "#!/bin/bash\necho '当前导览链路: newlink'\n", encoding="utf-8")
         (directory / "check_runtime.sh").write_text(
             "#!/bin/bash\n"
             "echo '{\"success\": true, \"errors\": []}'\n",

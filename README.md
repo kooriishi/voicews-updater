@@ -32,6 +32,11 @@
 - 受保护文件白名单：日志、导览草稿/发布/检查点等文件在更新与回滚时
   不被覆盖、不被删除（见「安全机制」）。
 - 更新后健康检查；不通过时自动回滚到更新前备份并重新拉起服务。
+- **更新后验证与系统巡检**：界面「系统巡检」按钮随时只读检查
+  基础环境、运行依赖、服务与核心进程、端口与 8091 音频接口、
+  导览新链路与 ROS 服务、唤醒与云端连通、热点/驱动/内核防护
+  共 A–G 七大类 21 项，逐项给出 PASS/WARN/FAIL 与修复建议，
+  可导出 JSON 报告；更新完成后自动运行全量巡检（见下）。
 - 导览互斥：导览进行中不允许更新；导览状态未知时明确提示，
   不会假装空闲。
 - 离线兜底：不连接服务器也能用 U 盘/本地目录更新。
@@ -280,9 +285,12 @@ mock 模式同样模拟连接流程：未连接时检查/更新会提示先连�
    `/opt/robot/current/voice_system`，
    修正属主并给顶层脚本加执行位。
 7. **启动与健康检查**：重新启动 `robot-voice`，在超时
-   （默认 60 秒）内做健康检查。
-8. **失败自动回滚**：应用或健康检查失败时，经 helper 回滚到
-   更新前备份并重新拉起服务，界面明确报告已回滚及失败原因。
+   （默认 60 秒）内做核心健康检查，随后自动运行 A–G 全量巡检
+   并在界面展示报告（核心项先在约 60 秒窗口内有限轮询再定论，
+   避免刚重启的假阴性）。
+8. **失败自动回滚**：应用失败、核心健康检查失败或巡检**核心项**
+   失败时，经 helper 回滚到更新前备份并重新拉起服务，界面明确
+   报告已回滚及失败原因。非核心巡检失败不回滚（见下节判定边界）。
 
 受保护白名单（更新与回滚同步时既不覆盖也不删除）：
 
@@ -300,6 +308,61 @@ mock 模式同样模拟连接流程：未连接时检查/更新会提示先连�
 `/opt/robot/updater/stage`）之内；目标路径必须位于写死目录内，
 符号链接目标一律拒绝；非 root 直接运行 helper 会报错退出。
 
+
+## 更新后验证与系统巡检
+
+界面点「系统巡检」或命令行运行即可，**只读无副作用**：不重启服务、
+不修改配置；发现问题只给出 `fix_hint` 修复建议与是否需要 sudo，
+由现场人员确认后处理。每项外部命令都有 5~10 秒严格超时，单项卡死
+（如网卡驱动卡死导致 `nmcli` 无响应）只影响该项，不拖死巡检。
+
+```bash
+voicews-updater --verify            # 人类可读摘要
+voicews-updater --verify --json     # JSON 报告（schema robot-updater-verify.v1）
+voicews-updater --verify --expected-version 20261214_103000
+# 退出码：总体 PASS/WARN 为 0，FAIL 非 0
+# 开发机：--mock --verify --json / --dry-run --sandbox-root <dir> --verify
+```
+
+检查项（A–G 七大类 21 项；双足机型导览/热点等不适用项标 SKIPPED
+且不计入总体判定）：
+
+| 类 | 内容 |
+| --- | --- |
+| A 基础环境 | A1 架构/磁盘、A2 `/opt/robot/state` 与 `/var/lib/voicews` 目录权限、A3 `ROS_DOMAIN_ID` 从 `~/.bashrc` 最后一条 export 动态解析（不硬编码） |
+| B 运行依赖 | B1 `check_runtime.sh` JSON success、B2 ffmpeg（缺失 WARN，MP3 上传 503） |
+| C 版本/服务/进程 | C1 `.deployed_version` 与 manifest 核对、C2 `robot-voice` active+enabled、Linger、表情屏（WARN）、导航 `ros_session`、C3 核心进程存活（进程检测为准，不靠 `ros2 node list` 缓存；识别链路半双工/全双工二选一） |
+| D 端口/音频接口 | D1 9090/8091/8092 监听（8091 须绑 `0.0.0.0` 才可跨机上传，仅回环判 FAIL 并提示改 `TOUR_AUDIO_API_HTTP_HOST`）、D2 8091 探活 404 `request_not_found` + `selected_catalog.json` |
+| E 导览/ROS | E1 导览新链路 newlink + 4 个环境变量 + 任务检查点、E2 `bringup.sh` 含 `ASR_SRV_SETUP=`、E3 `/current_robot_status` 响应、E4 `/tour/state`（恢复锁 FAIL；受限联调模式下 `navigation_ready=false` 属正常，不误判）、E5 `/tour/control` query、E6 地图快照（WARN） |
+| F 音频/云端 | F1 journal 唤醒就绪关键字 + 最近报错摘录、F2 云端大模型/TTS TCP 连通（WARN） |
+| G 热点/内核 | G1 热点 AP 接口经 `iw dev` 动态反查（不硬编码网卡/连接名）+ 地址 `10.42.0.1/24`、G2 `nmcli` 5 秒不卡死 + 内核驱动卡死关键字、G3 内核 HWE 包 hold + 关闭自动升级（WARN） |
+
+总体判定：任一 FAIL → FAIL；无 FAIL 有 WARN → WARN；全 PASS → PASS。
+
+**回滚判定边界（重要）**：更新后自动巡检中，只有**核心项**失败才
+触发自动回滚——B1 运行依赖、C2 语音服务、C3 核心进程、D2 8091
+探活，这些与新版本直接相关。非核心 FAIL（如热点未广播、内核未锁、
+导航未启动、地图快照缺失）**不回滚**，新版本保留，但结果页会明确
+标红并提示「验收尚未全部通过」，逐项给出修复建议，不会误报全部通过。
+
+**云端地址不硬编码**：F2 的云端 host:port 运行时从机器人本机配置
+解析，优先级为 `updater.env` / `robot.env` 的
+`VOICEWS_CLOUD_ENDPOINTS=host:port,host:port`，其次参数文件与启动
+日志；解析不到时该项 WARN 说明未配置。报告中只显示端口，主机已隐藏。
+
+**8091 上传返回 503 时看响应 `code`**：`audio_decoder_unavailable`
+缺 ffmpeg；`audio_catalog_unavailable` 媒体目录未初始化；
+`audio_api_disabled` 未启用或改后未重启；`audio_library_busy` /
+`media_store_busy` 文件锁占用，等待或重启服务；
+`reference_check_unavailable` 导览引用检查不可用（看 E4/E5）。
+
+常见修复（巡检报告里也会逐项给出）：目录属主不对时
+`sudo mkdir -p /var/lib/voicews /opt/robot/state && sudo chown -R hoson:hoson /var/lib/voicews /opt/robot/state`；
+缺 Python 系统包时用 apt 装 `python3-jsonschema python3-websocket`
+（pip 装在 `~/.local` 不算）；恢复锁长期不解除时确认机器人停稳后
+重启 `robot-voice`，仍锁定则停服务、备份挪走
+`config/tour/tour_task_checkpoint.json` 再启动。
+
 ## 验收清单
 
 开发机：
@@ -308,6 +371,8 @@ mock 模式同样模拟连接流程：未连接时检查/更新会提示先连�
       未连接时提示先连接，任意非空密码可连接，空密码报错。
 - [ ] 连接后检查显示有新版本；断开后更新被拦截并提示重连。
 - [ ] `--mock-scenario=up_to_date` 显示已是最新。
+- [ ] 界面点「系统巡检」能看到分组报告（mock 含 WARN 示例），
+      可导出 JSON；`--mock --verify --json` 结构完整、退出码正确。
 - [ ] `--mock-scenario=tour_busy` 时更新被阻止并说明原因。
 - [ ] `--mock-scenario=offline` 时明确提示离线，服务不受影响。
 - [ ] `--mock-scenario=health_fail` 时演示自动回滚并报告结果。

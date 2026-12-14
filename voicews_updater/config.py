@@ -44,6 +44,18 @@ class Config:
     helper_path: str = "/usr/local/libexec/voicews-updater-apply"
     bashrc_path: Path = None  # defaults to ~/.bashrc of the running user
     sandbox_root: Path = None
+    # -- post-update verification / inspection (verify.py) -------------
+    var_lib_dir: Path = Path("/var/lib/voicews")
+    home_dir: Path = None  # defaults to the running user's home
+    etc_dir: Path = Path("/etc")
+    # Cloud LLM/TTS endpoints for the F2 probe, resolved only from
+    # robot-local config (never hard-coded): "host:port,host:port".
+    cloud_endpoints: list = field(default_factory=list)
+    verify_command_timeout: float = 10.0
+    verify_poll_timeout: float = 60.0
+    verify_poll_interval: float = 5.0
+    verify_migrate_preview: bool = False
+    verify_total_timeout: float = 180.0
 
     @property
     def profile_label(self) -> str:
@@ -146,6 +158,9 @@ def load_config(config_path=None, overrides=None, sandbox_root=None) -> Config:
         "VOICEWS_ROBOT_USER", "VOICEWS_INSTALL_DIR", "VOICEWS_STATE_DIR",
         "VOICEWS_BACKUP_DIR", "VOICEWS_STAGE_DIR", "VOICEWS_MIN_FREE_GB",
         "VOICEWS_HEALTH_TIMEOUT", "VOICEWS_TOUR_CHECK",
+        "VOICEWS_VAR_LIB_DIR", "VOICEWS_CLOUD_ENDPOINTS",
+        "VOICEWS_VERIFY_TIMEOUT", "VOICEWS_VERIFY_POLL_TIMEOUT",
+        "VOICEWS_VERIFY_MIGRATE_PREVIEW",
     ]:
         if os.environ.get(key):
             values[key] = os.environ[key]
@@ -188,7 +203,23 @@ def load_config(config_path=None, overrides=None, sandbox_root=None) -> Config:
             pass
     if values.get("VOICEWS_TOUR_CHECK") in ("warn", "strict", "off"):
         cfg.tour_check = values["VOICEWS_TOUR_CHECK"]
-    cfg.bashrc_path = Path.home() / ".bashrc"
+    if values.get("VOICEWS_VAR_LIB_DIR"):
+        cfg.var_lib_dir = Path(values["VOICEWS_VAR_LIB_DIR"])
+    if values.get("VOICEWS_CLOUD_ENDPOINTS"):
+        cfg.cloud_endpoints = [values["VOICEWS_CLOUD_ENDPOINTS"]]
+    for key, attr in (
+        ("VOICEWS_VERIFY_TIMEOUT", "verify_command_timeout"),
+        ("VOICEWS_VERIFY_POLL_TIMEOUT", "verify_poll_timeout"),
+    ):
+        if values.get(key):
+            try:
+                setattr(cfg, attr, float(values[key]))
+            except ValueError:
+                pass
+    if values.get("VOICEWS_VERIFY_MIGRATE_PREVIEW") in ("1", "true"):
+        cfg.verify_migrate_preview = True
+    cfg.home_dir = Path.home()
+    cfg.bashrc_path = cfg.home_dir / ".bashrc"
 
     if sandbox_root:
         root = Path(sandbox_root).expanduser().resolve()
@@ -197,7 +228,10 @@ def load_config(config_path=None, overrides=None, sandbox_root=None) -> Config:
         cfg.state_dir = root / "opt/robot/state"
         cfg.backup_dir = root / "opt/robot/backup"
         cfg.stage_dir = root / "tmp/voice_system_deploy_hoson"
-        cfg.bashrc_path = root / "home/robot/.bashrc"
+        cfg.var_lib_dir = root / "var/lib/voicews"
+        cfg.home_dir = root / "home/robot"
+        cfg.etc_dir = root / "etc"
+        cfg.bashrc_path = cfg.home_dir / ".bashrc"
         if not values.get("VOICEWS_MIN_FREE_GB"):
             cfg.min_free_bytes = 1 * 1024 ** 2
 

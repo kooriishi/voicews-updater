@@ -91,6 +91,11 @@ class _Handler(BaseHTTPRequestHandler):
                               "text/html; charset=utf-8")
         if path == "/api/status":
             return self._send(200, self.engine.status())
+        if path == "/api/verify":
+            report = self.engine.verify_report
+            if report is None:
+                return self._send(404, {"error": "尚未运行巡检"})
+            return self._send(200, report)
         if path == "/api/connection":
             status = self.engine.status()
             return self._send(200, status["connection"])
@@ -121,7 +126,7 @@ class _Handler(BaseHTTPRequestHandler):
         engine = self.engine
         if engine.machine.busy and path in (
                 "/api/check", "/api/update", "/api/rollback",
-                "/api/connect", "/api/disconnect"):
+                "/api/connect", "/api/disconnect", "/api/verify"):
             return self._send(409, {"error": "已有操作正在进行，请等待完成后再试",
                                     **engine.status()})
         if path == "/api/connect":
@@ -142,6 +147,11 @@ class _Handler(BaseHTTPRequestHandler):
             return self._send(200, result)
         elif path == "/api/disconnect":
             return self._send(200, engine.disconnect_server())
+        elif path == "/api/verify":
+            # Read-only inspection; runs in background, report arrives
+            # via SSE status (verify_report) and GET /api/verify.
+            self._run_async(lambda: engine.verify(
+                expected_version=body.get("expected_version")))
         elif path == "/api/check":
             self._run_async(engine.check)
         elif path == "/api/update":

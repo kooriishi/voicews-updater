@@ -9,6 +9,9 @@ Examples:
     python3 -m voicews_updater check
     python3 -m voicews_updater update --local /media/hoson/USB/release
     python3 -m voicews_updater rollback
+    voicews-updater --verify            # 只读系统巡检（人类可读摘要）
+    voicews-updater --verify --json     # JSON 巡检报告，FAIL 时退出码非 0
+    voicews-updater --mock --verify --json
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from .config import load_config
 from .engine import MOCK_SCENARIOS, UpdaterEngine
 from .resources import extract_resources, self_executable_path
 from .state import BusyError
+from .verify import render_text_summary
 from .web import UpdaterServer
 
 DEFAULT_PORT = 8765
@@ -39,7 +43,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version",
                         version=f"voicews-updater {__version__}")
     parser.add_argument("action", nargs="?", default="serve",
-                        choices=("serve", "check", "update", "rollback", "status"),
+                        choices=("serve", "check", "update", "rollback", "status", "verify"),
                         help="serve=打开更新界面（默认）")
     parser.add_argument("--config", help="updater.env 配置文件路径")
     parser.add_argument("--profile", choices=("wheel", "two_feet"),
@@ -62,6 +66,13 @@ def build_parser() -> argparse.ArgumentParser:
                         help="自安装：提取打包资源并安装到机器人"
                              "（以 sudo 运行时直接安装，普通用户运行时"
                              "给出下一步命令）")
+    parser.add_argument("--verify", action="store_true",
+                        help="只读系统巡检：更新后验证与健康检查报告"
+                             "（不重启服务、不改配置）")
+    parser.add_argument("--json", action="store_true",
+                        help="--verify 时输出 JSON 报告")
+    parser.add_argument("--expected-version", metavar="VERSION",
+                        help="--verify 时核对期望的部署版本")
     parser.add_argument("--lock-file",
                         help="单实例锁文件（默认运行时目录下 voicews-updater.lock）")
     return parser
@@ -164,6 +175,20 @@ def main(argv=None) -> int:
     if args.action == "status":
         print(json.dumps(engine.status(), ensure_ascii=False, indent=2))
         return 0
+
+    if args.verify or args.action == "verify":
+        # Read-only: no single-instance lock, so it can run while the
+        # UI is open.
+        try:
+            report = engine.verify(expected_version=args.expected_version)
+        except BusyError as exc:
+            print(str(exc), file=sys.stderr)
+            return 2
+        if args.json:
+            print(json.dumps(report, ensure_ascii=False, indent=2))
+        else:
+            print(render_text_summary(report))
+        return 0 if report["overall_status"] in ("PASS", "WARN") else 1
 
     lock = SingleInstance(_lock_path(args))
     if not lock.acquire():

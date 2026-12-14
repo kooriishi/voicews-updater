@@ -64,6 +64,19 @@ background: #0d1219; color: #f2f5f9;}
 .conn-actions button { flex: 1 1 200px;}
 #conn-status { font-size: 20px;}
 .conn-note { font-size: 15px; color: #93a5bd; line-height: 1.6;}
+#btn-verify { background: #155e75; color: #cffafe; font-weight: 700;}
+#verify-panel { display: none;}
+#verify-panel h2 { font-size: 24px; margin: 4px 0 10px;}
+.verify-overall { font-size: 22px; font-weight: 700;}
+.verify-cat { font-size: 16px; color: #9fc3ff; margin: 16px 0 6px;
+text-transform: uppercase; letter-spacing: .04em;}
+.verify-item { border-top: 1px solid #2c3a4f; padding: 10px 0; font-size: 17px;
+line-height: 1.55;}
+.verify-item .st { font-weight: 800; margin-right: 8px;}
+.st-PASS { color: #4ade80;} .st-WARN { color: #fbbf24;}
+.st-FAIL { color: #f87171;} .st-SKIPPED { color: #93a5bd;}
+.verify-detail { color: #b8c4d6; font-size: 15px;}
+.verify-fix { color: #ffd9ae; font-size: 15px;}
 </style>
 </head>
 <body>
@@ -112,6 +125,7 @@ placeholder="输入密码连接（不保存）"></div>
 <button id="btn-update" disabled>一键更新到最新版本</button>
 <div class="row">
 <button id="btn-check">重新检查更新</button>
+<button id="btn-verify">系统巡检</button>
 <button id="btn-rollback" disabled>回滚到上一版本</button>
 </div>
 <div class="local">
@@ -125,6 +139,18 @@ placeholder="输入密码连接（不保存）"></div>
 <div class="progress-wrap">
 <div class="bar"><div id="bar-fill"></div></div>
 <div id="stage">待命</div>
+</div>
+
+<div class="card" id="verify-panel">
+<h2>系统巡检报告</h2>
+<div class="verify-overall" id="verify-overall"></div>
+<div id="verify-items"></div>
+<div class="foot">
+<button id="btn-verify-export" style="background:#263449;color:#f2f5f9">导出巡检报告 JSON</button>
+</div>
+<div class="conn-note">巡检为只读检查，不重启服务、不修改配置。更新后自动巡检中，
+只有核心项（运行依赖、语音服务、核心进程、8091 探活）失败才会自动回滚；
+非核心问题（如热点、内核锁、导航未起）会标红提示但不会回滚。</div>
 </div>
 
 <details>
@@ -242,6 +268,9 @@ btn.textContent = tourBusy? '导览进行中，暂不能更新'
 : (!s.latest? '暂无可用新版本（可用 U 盘更新）'
 : (s.update_available? '一键更新到最新版本': '重新安装当前版本（修复）')));
 $('btn-check').disabled = busy;
+$('btn-verify').disabled = busy || s.verify_running;
+$('btn-verify').textContent = s.verify_running ? '巡检中…' : '系统巡检';
+renderVerify(s);
 $('btn-local').disabled = busy || tourBusy;
 $('btn-rollback').disabled = busy ||!s.backups.length;
 
@@ -270,6 +299,73 @@ if (['SUCCEEDED','FAILED','ROLLED_BACK'].includes(s.state)) result.style.display
 
 $('logs').textContent = s.logs.join('\\n');
 $('logs').scrollTop = $('logs').scrollHeight;
+}
+
+const VERIFY_CATS = {
+base_environment: 'A 基础环境与目录权限',
+runtime_dependencies: 'B 运行依赖',
+version_service_process: 'C 版本、服务与核心进程',
+ports_audio_api: 'D 端口与 8091 音频接口',
+tour_ros: 'E 导览链路与 ROS 服务',
+audio_cloud: 'F 音频、唤醒与云端连通',
+network_kernel: 'G 热点、驱动与内核防护'
+};
+
+function renderVerify(s) {
+const panel = $('verify-panel');
+const report = s.verify_report;
+if (!report && !s.verify_running) { panel.style.display = 'none'; return; }
+panel.style.display = 'block';
+const overall = $('verify-overall');
+if (s.verify_running && !report) {
+overall.textContent = '正在巡检，请稍候…';
+$('verify-items').innerHTML = '';
+return;
+}
+if (!report) return;
+const counts = report.counts || {};
+overall.innerHTML = '';
+const span = document.createElement('span');
+span.className = 'st-' + report.overall_status;
+span.textContent = '总体：' + report.overall_status;
+overall.appendChild(span);
+overall.appendChild(document.createTextNode(
+'（PASS ' + (counts.pass || 0) + ' / WARN ' + (counts.warn || 0) +
+' / FAIL ' + (counts.fail || 0) + ' / SKIPPED ' + (counts.skipped || 0) +
+'）' + (s.verify_running ? ' 正在重新巡检…' : '')));
+const box = $('verify-items');
+box.innerHTML = '';
+let category = null;
+(report.checks || []).forEach(check => {
+if (check.category !== category) {
+category = check.category;
+const head = document.createElement('div');
+head.className = 'verify-cat';
+head.textContent = VERIFY_CATS[category] || category;
+box.appendChild(head);
+}
+const item = document.createElement('div');
+item.className = 'verify-item';
+const st = document.createElement('span');
+st.className = 'st st-' + check.status;
+st.textContent = check.id + ' ' + check.status;
+item.appendChild(st);
+item.appendChild(document.createTextNode(check.name + '：' + check.summary));
+if (check.detail) {
+const detail = document.createElement('div');
+detail.className = 'verify-detail';
+detail.textContent = check.detail;
+item.appendChild(detail);
+}
+if (check.fix_hint) {
+const fix = document.createElement('div');
+fix.className = 'verify-fix';
+fix.textContent = '修复建议：' + check.fix_hint +
+(check.requires_sudo ? '（需 sudo）' : '');
+item.appendChild(fix);
+}
+box.appendChild(item);
+});
 }
 
 async function refresh() {
@@ -308,6 +404,17 @@ if (ev.key === 'Enter') $('btn-connect').click();
 });
 $('btn-disconnect').onclick = () => post('/api/disconnect');
 $('btn-check').onclick = () => post('/api/check');
+$('btn-verify').onclick = () => post('/api/verify');
+$('btn-verify-export').onclick = () => {
+if (!last || !last.verify_report) { alert('尚未运行巡检'); return; }
+const blob = new Blob([JSON.stringify(last.verify_report, null, 2)],
+{type: 'application/json'});
+const a = document.createElement('a');
+a.href = URL.createObjectURL(blob);
+a.download = 'voicews-updater-verify.json';
+a.click();
+URL.revokeObjectURL(a.href);
+};
 $('btn-update').onclick = () => {
 if (confirm('更新过程约需 1～3 分钟，期间机器人语音将暂时停止，更新完成后自动恢复并校验。是否继续？'))
 post('/api/update', {source: 'remote'});
