@@ -1,0 +1,69 @@
+name: Build executable
+
+# Builds the single-file voicews-updater executable on Ubuntu 22.04
+# (Python 3.10) so the PyInstaller binary runs on the robots, which are
+# Ubuntu 22.04 + ROS 2 Humble. Runs the test suite first, uploads the
+# binary as a workflow artifact, and attaches it to the GitHub Release
+# when a v* tag is pushed.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Install PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pyinstaller
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Build single executable (PyInstaller onefile)
+        run: bash packaging/build_executable.sh --pyinstaller
+
+      - name: Smoke test the executable
+        run: |
+          ./dist/voicews-updater --version
+          ./dist/voicews-updater --help
+          ./dist/voicews-updater --mock --port 18765 &
+          pid=$!
+          for i in $(seq 1 20); do
+            if python3 -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:18765/api/status', timeout=2)"; then
+              break
+            fi
+            sleep 0.5
+          done
+          python3 -c "import json,urllib.request; s=json.load(urllib.request.urlopen('http://127.0.0.1:18765/api/status', timeout=2)); assert s['mode']=='mock', s; assert 'connection' in s, s; print('mock status ok:', s['state'])"
+          kill $pid
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: voicews-updater-ubuntu22.04
+          path: dist/voicews-updater
+          if-no-files-found: error
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/voicews-updater
+          generate_release_notes: true
